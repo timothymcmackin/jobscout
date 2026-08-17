@@ -14,6 +14,7 @@ import sources as SRC
 from sources import arbeitnow as ARBEITNOW
 from sources import base as BASE
 from sources import himalayas as HIMALAYAS
+from sources import hn_jobs as HN_JOBS
 from sources import http as HTTP
 from sources import jobicy as JOBICY
 from sources import jobspy as JOBSPY
@@ -710,6 +711,29 @@ class TestOtherAdapters(unittest.TestCase):
         self.assertEqual(rows[1]["title"], "No Colon Role")
         self.assertEqual(rows[2]["company"], "Globex")
         self.assertEqual(rows[2]["title"], "Senior Engineer: Platform Team")
+
+    def test_hn_jobs_parses_company_out_of_the_yc_batch_convention(self):
+        payload = {"hits": [
+            {"title": "Acme (YC S23) Is Hiring a Founding Engineer",
+             "url": "https://ycombinator.com/companies/acme/jobs/1",
+             "created_at": "2026-07-10T12:00:00Z"},
+            {"title": "No Batch Marker Here", "url": "https://example.com/j/2",
+             "created_at": "2026-07-11T00:00:00Z"},
+        ]}
+        with patch.object(HN_JOBS, "fetch_json", return_value=payload):
+            rows = list(HN_JOBS.collect_hn_jobs(None))
+        self.assertEqual(rows[0]["company"], "Acme")
+        self.assertEqual(rows[0]["date"], "2026-07-10T12:00:00Z")
+        self.assertEqual(rows[1]["company"], "")
+
+    def test_hn_jobs_skips_rows_without_a_title_and_rejects_wrong_envelope(self):
+        payload = {"hits": [{"title": "", "url": "https://example.com/j"},
+                            {"url": "https://example.com/j2"}]}
+        with patch.object(HN_JOBS, "fetch_json", return_value=payload):
+            self.assertEqual(list(HN_JOBS.collect_hn_jobs(None)), [])
+        with patch.object(HN_JOBS, "fetch_json", return_value={"jobs": []}):
+            with self.assertRaisesRegex(ValueError, "unexpected response shape"):
+                list(HN_JOBS.collect_hn_jobs(None))
 
     def test_json_helper_fails_closed_on_invalid_json(self):
         response = F.SafeResponse(200, {"Content-Type": "application/json"}, b"not json")

@@ -14,8 +14,8 @@
 
 JobScout has three local parts:
 
-1. **The brain** — scrapes nine job boards (Indeed + LinkedIn via JobSpy, plus
-   seven remote-job boards over their public APIs/feeds — see "Job boards"
+1. **The brain** — scrapes ten job boards (Indeed + LinkedIn via JobSpy, plus
+   eight remote-job boards over their public APIs/feeds — see "Job boards"
    below), fetches each posting's full text, and has a local Ollama model judge
    it against your profile (a verdict + a 0–100 score). Good matches are
    published to your dashboard with a "posted N days ago" freshness note.
@@ -232,6 +232,7 @@ needed:
 | Himalayas | Public API | Large remote aggregator |
 | Working Nomads | Public API | Large general remote board |
 | We Work Remotely | RSS feed | Major remote board |
+| Hacker News Jobs | Public API | YC-network "Is Hiring" posts |
 
 Every board is optional. To turn one off, add a `sources` block to `config.json`
 with only the overrides (unlisted boards stay on; use JSON `true`/`false`

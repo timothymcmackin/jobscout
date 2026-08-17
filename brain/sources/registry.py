@@ -11,6 +11,7 @@ from __future__ import annotations
 from .arbeitnow import collect_arbeitnow
 from .base import SourceSpec
 from .himalayas import collect_himalayas
+from .hn_jobs import collect_hn_jobs
 from .jobicy import collect_jobicy
 from .jobspy import collect_jobspy
 from .remoteok import collect_remoteok
@@ -30,6 +31,7 @@ SOURCES = (
     SourceSpec("jobicy", "Jobicy", collect_jobicy),
     SourceSpec("himalayas", "Himalayas", collect_himalayas),
     SourceSpec("working_nomads", "Working Nomads", collect_working_nomads),
+    SourceSpec("hn_jobs", "Hacker News Jobs", collect_hn_jobs),
     SourceSpec("wwr", "We Work Remotely RSS", collect_wwr),
     # User-configured feeds: only "set up" when the config lists any, so an
     # empty list is skipped rather than reported as a degraded source.

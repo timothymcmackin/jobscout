@@ -64,9 +64,9 @@ onboarding first so `config.json` + `profile.md` exist.
 
 `registry.py` is the only code-level list of boards: JobSpy (Indeed + LinkedIn),
 RemoteOK, Arbeitnow, Remotive, Jobicy, Himalayas, Working Nomads, We Work
-Remotely RSS, and the user's own RSS feeds (`extra_rss`). Every board defaults
-ON; the optional `sources` block in `config.json` carries explicit off-switches
-and rejects unknown keys loudly.
+Remotely RSS, Hacker News Jobs, and the user's own RSS feeds (`extra_rss`).
+Every board defaults ON; the optional `sources` block in `config.json` carries
+explicit off-switches and rejects unknown keys loudly.
 
 To add a board: one adapter module under `sources/` yielding the common job
 shape (`{source, title, company, location, url, description, date}`), one
