@@ -45,6 +45,19 @@ class SourceSpec:
     active: Callable[[Any], bool] | None = None
 
 
+def search_terms(conf) -> list[str]:
+    """The user's job-board search phrases from config, or [] when the adapter
+    was handed no usable config (tests pass None). Adapters that can filter
+    server-side run one targeted call per term ON TOP of their unfiltered
+    newest page — a niche role is a sliver of a general feed, so the newest-N
+    page alone almost never contains it."""
+    search = getattr(conf, "search", None)
+    queries = getattr(search, "queries", None)
+    if not isinstance(queries, list):
+        return []
+    return [q.strip() for q in queries if isinstance(q, str) and q.strip()]
+
+
 def _text(value: object, cap: int) -> str:
     if value is None:
         return ""

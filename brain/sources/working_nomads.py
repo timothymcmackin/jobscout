@@ -30,6 +30,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from urllib.parse import quote
 
+from .base import search_terms
 from .http import fetch_json
 
 WORKING_NOMADS_SEARCH = "https://www.workingnomads.com/jobsapi/_search"
@@ -41,6 +42,27 @@ MAX_API_ENTRIES = 100
 SOURCE_FIELDS = "title,company,company_slug,slug,locations,pub_date"
 QUERY = (f"?q=expired:false&sort=pub_date:desc&size={MAX_API_ENTRIES}"
          f"&_source_includes={SOURCE_FIELDS},description")
+# Targeted pass: one call per search term, as an exact title phrase. Measured:
+# title:"technical writer" returns the handful of matching live rows out of
+# thousands, none of which reach the newest-100 page. A phrase (not bare words)
+# so "technical writer" cannot match "Technical Program Manager".
+MAX_SEARCH_TERMS = 8
+
+
+def _term_query(term: str) -> str:
+    # Strip characters that carry meaning in Lucene query syntax so a
+    # user-written term stays a plain phrase inside the quotes.
+    clean = "".join(ch for ch in term if ch not in '"\\:()[]{}^~*?/')
+    return quote(f'expired:false AND title:"{clean}"', safe="")
+
+
+def _urls(conf) -> list[str]:
+    urls = [WORKING_NOMADS_SEARCH + QUERY]
+    for term in search_terms(conf)[:MAX_SEARCH_TERMS]:
+        urls.append(f"{WORKING_NOMADS_SEARCH}?q={_term_query(term)}"
+                    f"&sort=pub_date:desc&size={MAX_API_ENTRIES}"
+                    f"&_source_includes={SOURCE_FIELDS},description")
+    return urls
 
 
 def _location(value: object) -> str:
@@ -73,29 +95,52 @@ def _company_from_slug(slug: object) -> str:
     return slug.strip().replace("-", " ").title()
 
 
-def collect_working_nomads(_conf) -> Iterator[dict]:
+def _hits(url: str) -> list:
     # Elasticsearch envelope: {"hits": {"hits": [{"_source": {...}}, ...]}}
-    data = fetch_json(WORKING_NOMADS_SEARCH + QUERY)
+    data = fetch_json(url)
     if not isinstance(data, dict):
         raise ValueError("unexpected response shape")
     hits = data.get("hits")
     if not isinstance(hits, dict) or not isinstance(hits.get("hits"), list):
         raise ValueError("unexpected response shape")
+    return hits["hits"]
 
-    for hit in hits["hits"][:MAX_API_ENTRIES]:
-        if not isinstance(hit, dict):
+
+def collect_working_nomads(conf) -> Iterator[dict]:
+    """The unfiltered newest page, then one exact-title call per search term,
+    de-duplicated by slug. A bad shape on the newest page fails the board; a
+    failed targeted call only loses that term's extra rows."""
+    seen: set[str] = set()
+    sent = 0
+    for index, url in enumerate(_urls(conf)):
+        try:
+            hits = _hits(url)
+        except Exception:
+            if index == 0:
+                raise
             continue
-        row = hit.get("_source")
-        if not isinstance(row, dict) or not row.get("title"):
-            continue
-        yield {
-            "source": "API/Working Nomads",
-            "title": row.get("title"),
-            # company_slug is the fallback for the same reason Himalayas needs
-            # one: a feed-sourced row can arrive without a display name.
-            "company": row.get("company") or _company_from_slug(row.get("company_slug")),
-            "location": _location(row.get("locations")),
-            "url": _url(row.get("slug")),
-            "description": row.get("description"),
-            "date": row.get("pub_date"),
-        }
+        for hit in hits:
+            if sent >= MAX_API_ENTRIES:
+                return
+            if not isinstance(hit, dict):
+                continue
+            row = hit.get("_source")
+            if not isinstance(row, dict) or not row.get("title"):
+                continue
+            slug = row.get("slug")
+            if isinstance(slug, str) and slug:
+                if slug in seen:
+                    continue
+                seen.add(slug)
+            sent += 1
+            yield {
+                "source": "API/Working Nomads",
+                "title": row.get("title"),
+                # company_slug is the fallback for the same reason Himalayas
+                # needs one: a feed-sourced row can arrive without a display name.
+                "company": row.get("company") or _company_from_slug(row.get("company_slug")),
+                "location": _location(row.get("locations")),
+                "url": _url(row.get("slug")),
+                "description": row.get("description"),
+                "date": row.get("pub_date"),
+            }

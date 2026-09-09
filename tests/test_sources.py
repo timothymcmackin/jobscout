@@ -560,6 +560,39 @@ class TestOtherAdapters(unittest.TestCase):
         self.assertEqual(rows[0]["title"], "Content Designer")
         self.assertEqual(rows[0]["description"], "Short")
 
+    def test_jobicy_adds_one_tag_call_per_search_term_and_dedups(self):
+        conf = _conf(search=types.SimpleNamespace(
+            queries=["technical writer", "api documentation"]))
+        calls = []
+
+        def fake(url):
+            calls.append(url)
+            if "tag=" not in url:
+                return {"jobs": [{"jobTitle": "Newest", "url": "https://jobicy.com/j/1"}]}
+            return {"jobs": [{"jobTitle": "Newest", "url": "https://jobicy.com/j/1"},
+                             {"jobTitle": "Writer", "url": f"https://jobicy.com/j/{len(calls)}"}]}
+
+        with patch.object(JOBICY, "fetch_json", side_effect=fake):
+            rows = list(JOBICY.collect_jobicy(conf))
+        self.assertEqual(calls[0], JOBICY.JOBICY_API)
+        self.assertIn("tag=technical%20writer", calls[1])
+        self.assertIn("tag=api%20documentation", calls[2])
+        # The newest-page row appears once; each targeted row once.
+        self.assertEqual([r["url"] for r in rows],
+                         ["https://jobicy.com/j/1", "https://jobicy.com/j/2",
+                          "https://jobicy.com/j/3"])
+
+    def test_jobicy_failed_targeted_call_keeps_the_rest(self):
+        conf = _conf(search=types.SimpleNamespace(queries=["writer"]))
+        good = {"jobs": [{"jobTitle": "A", "url": "https://jobicy.com/j/a"}]}
+        with patch.object(JOBICY, "fetch_json", side_effect=[good, {"oops": 1}]):
+            rows = list(JOBICY.collect_jobicy(conf))
+        self.assertEqual([r["title"] for r in rows], ["A"])
+        # ...but a bad NEWEST page still fails the board.
+        with patch.object(JOBICY, "fetch_json", side_effect=[{"oops": 1}, good]):
+            with self.assertRaisesRegex(ValueError, "unexpected response shape"):
+                list(JOBICY.collect_jobicy(conf))
+
     def test_himalayas_uses_application_link_and_joins_locations(self):
         payload = {"jobs": [{
             "title": "UX Researcher", "companyName": "Hooli",
@@ -678,6 +711,36 @@ class TestOtherAdapters(unittest.TestCase):
         self.assertTrue(url.startswith("https://www.workingnomads.com/jobs/"))
         for char in ("?", "#", "/../"):
             self.assertNotIn(char, url[len("https://www.workingnomads.com/jobs/"):])
+
+    def test_working_nomads_adds_an_exact_title_call_per_search_term(self):
+        conf = _conf(search=types.SimpleNamespace(
+            queries=['tech "writer" AND (x)', "api documentation"]))
+        calls = []
+
+        def fake(url):
+            calls.append(url)
+            n = len(calls)
+            return {"hits": {"hits": [
+                {"_source": {"title": "Shared", "company": "X", "slug": "shared"}},
+                {"_source": {"title": f"Row {n}", "company": "X", "slug": f"row-{n}"}},
+            ]}}
+
+        with patch.object(WN, "fetch_json", side_effect=fake):
+            rows = list(WN.collect_working_nomads(conf))
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(calls[0].startswith(WN.WORKING_NOMADS_SEARCH + "?q=expired"))
+        # Lucene-significant characters are stripped so the term stays one phrase.
+        self.assertIn("title%3A%22tech%20writer%20AND%20x%22", calls[1])
+        self.assertIn("title%3A%22api%20documentation%22", calls[2])
+        self.assertIn("expired%3Afalse", calls[1])
+        self.assertEqual([r["title"] for r in rows],
+                         ["Shared", "Row 1", "Row 2", "Row 3"])
+
+    def test_working_nomads_no_config_means_only_the_newest_page(self):
+        payload = {"hits": {"hits": []}}
+        with patch.object(WN, "fetch_json", return_value=payload) as fetched:
+            list(WN.collect_working_nomads(None))
+        self.assertEqual(fetched.call_count, 1)
 
     def test_working_nomads_falls_back_to_company_slug(self):
         payload = {"hits": {"hits": [
