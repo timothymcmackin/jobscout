@@ -87,6 +87,41 @@ check_ollama() {
     fi
 }
 
+# Headless runs (the scheduler): make sure an Ollama server answers, starting
+# `ollama serve` for this run if none does. Sets OLLAMA_PID when we started it,
+# so stop_ollama can reap it on exit; a server that was already running is
+# left alone. Exits with a remedy only if Ollama isn't installed at all.
+OLLAMA_PID=""
+ensure_ollama_running() {
+    if ! command -v ollama >/dev/null 2>&1; then
+        die "Ollama was not found." \
+            "Install Homebrew:  https://brew.sh" \
+            "Then:  brew install ollama"
+    fi
+    if ollama list >/dev/null 2>&1; then
+        return
+    fi
+    say "Ollama isn't running — starting a server for this run…"
+    ollama serve >/dev/null 2>&1 &
+    OLLAMA_PID=$!
+    local i
+    for ((i = 0; i < 40; i++)); do
+        if ollama list >/dev/null 2>&1; then
+            say "Ollama is up."
+            return
+        fi
+        sleep 0.5
+    done
+    warn "Ollama didn't answer within 20s — the search will likely fail its warm-up."
+}
+
+stop_ollama() {
+    if [[ -n "$OLLAMA_PID" ]]; then
+        kill "$OLLAMA_PID" >/dev/null 2>&1 || true
+        OLLAMA_PID=""
+    fi
+}
+
 # --- venv setup (1-install.command) -----------------------------------------
 
 # Create the venv and install pinned deps. Idempotent: skipped once .venv exists.

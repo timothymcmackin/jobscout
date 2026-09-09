@@ -10,6 +10,10 @@
 #
 # Just open the dashboard to look at it, WITHOUT running a new search:
 #   ./2-search-jobs.command --no-search   (alias: --view)  — this is what 3-open-dashboard.command runs
+# Unattended search (what the scheduler runs — see 4-schedule.command):
+#   ./2-search-jobs.command --headless   no browser; the dashboard is started only
+#                                        for the run (or reused if already up) and
+#                                        the script exits when the search is done
 # Settings, without searching:
 #   ./2-search-jobs.command --setup     re-run the whole interview
 #   ./2-search-jobs.command --assist-profile  re-run with optional local-model help
@@ -46,12 +50,17 @@ case "${1:-}" in
         ;;
 esac
 
-# --- view-only mode: open the dashboard without searching -------------------
-# Consume the flag so it's never forwarded to the brain (which we skip anyway).
+# --- view-only / headless modes ---------------------------------------------
+# Consume the flags so they're never forwarded to the brain.
 NO_SEARCH=0
+HEADLESS=0
 case "${1:-}" in
     --no-search|--view)
         NO_SEARCH=1
+        shift
+        ;;
+    --headless)
+        HEADLESS=1
         shift
         ;;
 esac
@@ -72,7 +81,13 @@ fi
 
 # Ollama and keep-awake are only for the search. Viewing the dashboard needs neither.
 if (( ! NO_SEARCH )); then
-    check_ollama
+    if (( HEADLESS )); then
+        # Nobody is watching a scheduled run, so a stopped Ollama can't be fixed
+        # by hand: start a server just for this run (stopped again on exit).
+        ensure_ollama_running
+    else
+        check_ollama
+    fi
     # Keep the Mac awake for the whole run (a full search can take several minutes).
     # -i prevents idle sleep only; -w "$$" ties caffeinate's lifetime to THIS script,
     # so it self-reaps when we exit — that's why the cleanup trap below only needs to
@@ -89,34 +104,56 @@ DASH_URL="http://127.0.0.1:${PORT}/"
 # either loopback family). Without this, a server squatting IPv6 *:PORT coexists
 # with our IPv4 bind — the dashboard looks up, but your browser (and the brain's
 # publish) can hit the squatter instead. Caught here with a clear remedy.
+DASH_PID=""
 if port_in_use "$PORT"; then
-    die "Port ${PORT} is already in use by another program." \
-        "JobScout's dashboard needs it. Stop that program, or change \"dashboard_port\" in config.json to a free port." \
-        "See what's using it:  lsof -nP -iTCP:${PORT} -sTCP:LISTEN"
+    # A scheduled run must not fail just because you left the dashboard open:
+    # if the squatter IS a JobScout dashboard, publish to it and leave it be.
+    if (( HEADLESS )) && wait_for_dashboard "$PORT"; then
+        say "Dashboard already running on ${DASH_URL} — reusing it."
+    else
+        die "Port ${PORT} is already in use by another program." \
+            "JobScout's dashboard needs it. Stop that program, or change \"dashboard_port\" in config.json to a free port." \
+            "See what's using it:  lsof -nP -iTCP:${PORT} -sTCP:LISTEN"
+    fi
 fi
 
 # Start the dashboard in the background so the brain can publish to it. It stays
-# up afterwards for you to review. Always clean it up on exit.
-say ""
-say "Starting the dashboard on ${DASH_URL} …"
-"$PYBIN" dashboard/server.py --port "$PORT" --no-open &
-DASH_PID=$!
-# caffeinate self-reaps via -w "$$" (see above); only the dashboard needs killing.
-cleanup() { kill "$DASH_PID" >/dev/null 2>&1 || true; }
+# up afterwards for you to review (headless: only for the run). Always clean it
+# up on exit — caffeinate self-reaps via -w "$$" (see above), and stop_ollama is
+# a no-op unless ensure_ollama_running started a server for this run.
+cleanup() {
+    if [[ -n "$DASH_PID" ]]; then kill "$DASH_PID" >/dev/null 2>&1 || true; fi
+    stop_ollama
+}
 trap cleanup EXIT INT TERM
 
-if ! wait_for_dashboard "$PORT" "$DASH_PID"; then
-    die "The dashboard didn't come up on port ${PORT}." \
-        "Another program may be using that port — close it, or change \"dashboard_port\" in config.json." \
-        "See what's using it:  lsof -nP -iTCP:${PORT} -sTCP:LISTEN"
+if [[ -z "$DASH_PID" ]] && ! port_in_use "$PORT"; then
+    say ""
+    say "Starting the dashboard on ${DASH_URL} …"
+    "$PYBIN" dashboard/server.py --port "$PORT" --no-open &
+    DASH_PID=$!
+    if ! wait_for_dashboard "$PORT" "$DASH_PID"; then
+        die "The dashboard didn't come up on port ${PORT}." \
+            "Another program may be using that port — close it, or change \"dashboard_port\" in config.json." \
+            "See what's using it:  lsof -nP -iTCP:${PORT} -sTCP:LISTEN"
+    fi
+    say "Dashboard ready."
 fi
-say "Dashboard ready."
 
 # Search for jobs (unless we're in view-only mode). The brain publishes good
 # matches to the running dashboard.
+SEARCH_RC=0
 if (( ! NO_SEARCH )); then
     header "Searching for jobs (this can take several minutes)…"
-    "$PYBIN" brain/run.py "$@" || warn "The job search ended with an error (see the messages above)."
+    "$PYBIN" brain/run.py "$@" || { SEARCH_RC=$?; warn "The job search ended with an error (see the messages above)."; }
+fi
+
+# Headless: no browser, nothing to wait for. The trap stops the dashboard we
+# started (a reused one keeps running) and any Ollama we started.
+if (( HEADLESS )); then
+    say ""
+    say "Headless run finished ($(date '+%Y-%m-%d %H:%M'))."
+    exit "$SEARCH_RC"
 fi
 
 # Open the dashboard, then hand the terminal over to it.
