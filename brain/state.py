@@ -20,6 +20,9 @@ SCORED_FILE = STATE_DIR / "scored.json"
 # Written before every publish attempt so a failed/missing dashboard never loses a
 # run's output; cleared once the dashboard accepts it. (See brain/run.py.)
 PENDING_FILE = STATE_DIR / "pending.json"
+# When the last scrape completed. Sizes the next run's lookback window so a
+# 3-hourly schedule asks boards for "since last run", not a fixed week.
+LAST_RUN_FILE = STATE_DIR / "last_run.json"
 
 
 def _job_id(job: dict) -> str:
@@ -76,6 +79,28 @@ def _atomic_write(path, text: str) -> None:
 
 def save_scored(scored: dict[str, dict]) -> None:
     _atomic_write(SCORED_FILE, json.dumps(scored, indent=2, sort_keys=True))
+
+
+# --- last successful scrape -------------------------------------------------
+
+def load_last_run() -> datetime | None:
+    """UTC time the last scrape completed, or None (first run / unreadable)."""
+    if not LAST_RUN_FILE.exists():
+        return None
+    try:
+        data = json.loads(LAST_RUN_FILE.read_text(encoding="utf-8"))
+        when = datetime.fromisoformat(str(data.get("scraped_at", "")))
+    except (json.JSONDecodeError, OSError, ValueError, AttributeError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when
+
+
+def save_last_run(when: datetime | None = None) -> None:
+    when = when or datetime.now(timezone.utc)
+    _atomic_write(LAST_RUN_FILE, json.dumps(
+        {"scraped_at": when.isoformat(timespec="seconds")}, indent=2))
 
 
 # --- pending publish outbox -------------------------------------------------

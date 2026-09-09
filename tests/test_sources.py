@@ -4,7 +4,7 @@ import contextlib
 import io
 import types
 import unittest
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pathsetup  # noqa: F401
@@ -386,6 +386,37 @@ class TestJobSpyAdapter(unittest.TestCase):
     def test_google_query_without_location(self):
         self.assertEqual(JOBSPY.google_query(" api docs ", "", False), "api docs jobs")
 
+    def test_lookback_hours_clamps_gap_plus_overlap(self):
+        now = datetime(2026, 9, 9, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(JOBSPY.lookback_hours(None, now), JOBSPY.HOURS_OLD)
+        three_hours_ago = now - timedelta(hours=3)
+        self.assertEqual(JOBSPY.lookback_hours(three_hours_ago, now), JOBSPY.MIN_HOURS_OLD)
+        two_days_ago = now - timedelta(hours=48)
+        self.assertEqual(JOBSPY.lookback_hours(two_days_ago, now), 48 + JOBSPY.OVERLAP_HOURS)
+        a_month_ago = now - timedelta(days=30)
+        self.assertEqual(JOBSPY.lookback_hours(a_month_ago, now), JOBSPY.HOURS_OLD)
+        # A naive timestamp is read as UTC; a future one (clock skew) is not trusted.
+        self.assertEqual(JOBSPY.lookback_hours(now.replace(tzinfo=None) - timedelta(hours=3), now),
+                         JOBSPY.MIN_HOURS_OLD)
+        self.assertEqual(JOBSPY.lookback_hours(now + timedelta(hours=1), now), JOBSPY.HOURS_OLD)
+
+    def test_window_flows_from_config_to_every_board_call(self):
+        seen = []
+        conf = _conf(
+            search=types.SimpleNamespace(remote_preference="remote-only", queries=["eng"],
+                                         country="united states", city=""),
+            extra_jobspy_locations=["Canada"], lookback_hours=30,
+        )
+        with patch.object(JOBSPY, "scrape_jobspy",
+                          lambda *a, **k: seen.append(k.get("hours_old")) or []), \
+                patch.object(JOBSPY.time, "sleep", lambda *_: None), quiet():
+            list(JOBSPY.collect_jobspy(conf))
+        self.assertTrue(seen and all(h == 30 for h in seen))
+        # No/invalid window on the config -> the full default.
+        for bad in (0, -1, 9999, "24", True, None):
+            self.assertEqual(JOBSPY._hours_old(_conf(lookback_hours=bad)), JOBSPY.HOURS_OLD)
+        self.assertEqual(JOBSPY._hours_old(_conf()), JOBSPY.HOURS_OLD)
+
     def test_both_sites_off_never_touches_jobspy(self):
         conf = _conf(source_on=lambda _name: False)
         self.assertEqual(list(JOBSPY.collect_jobspy(conf)), [])
@@ -417,7 +448,7 @@ class TestExtraLocations(unittest.TestCase):
             extra_jobspy_locations=list(locations),
         )
         with patch.object(JOBSPY, "scrape_jobspy",
-                          lambda q, site, c, city, is_remote, location_override=None:
+                          lambda q, site, c, city, is_remote, location_override=None, **k:
                           captured.append((c, location_override)) or []), \
                 patch.object(JOBSPY.time, "sleep", lambda *_: None), quiet():
             list(JOBSPY._extra_locations(conf, ["indeed", "linkedin"]))

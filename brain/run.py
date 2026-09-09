@@ -103,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--publish-only", action="store_true",
                     help="don't scrape/judge — just push any results held from a "
                          "previous run that couldn't reach the dashboard")
+    ap.add_argument("--hours", type=int, default=0,
+                    help="ask the boards for postings from the last N hours "
+                         "(default: since the previous run, +6h overlap, "
+                         "clamped to 24..168)")
     ap.add_argument("--check-sources", action="store_true",
                     help="run every enabled source and report what each actually "
                          "returned, then exit — no judging, no publishing. Exits "
@@ -121,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
     # exit. A dead board does not raise — it just yields less — so the only way
     # to see one is to count. No model calls, so it's safe to run whenever a run
     # feels thin (it IS a full scrape, so it takes the scrape's time).
+    conf.lookback_hours = _lookback(args)
+
     if args.check_sources:
         sources.collect(conf)
         print()
@@ -176,6 +182,11 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
     # 3. source + dedup
     raw = sources.collect(conf)
     print(f"\nRaw results: {len(raw)}")
+    # The scrape itself succeeded (whatever it found), so the next run may
+    # narrow its window to "since now". Recorded even for a dry run: the
+    # boards were asked, and the judging that follows doesn't change that.
+    if raw:
+        state.save_last_run()
     # Which sources actually pulled their weight — printed right next to the
     # count it explains. A source that quietly returns nothing (a retired feed
     # URL, a renamed API field) is otherwise invisible: the run just looks like
@@ -316,6 +327,20 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
     state.save_scored(scored)
     # Binary outcome only — the body carries no count, just new-vs-none.
     return 0, ("new" if (added or 0) > 0 else "none")
+
+
+def _lookback(args) -> int:
+    """The JobSpy window for this run: --hours when given (clamped to the
+    adapter's range), else sized from the last successful scrape."""
+    from sources import jobspy
+    if args.hours and args.hours > 0:
+        return max(jobspy.MIN_HOURS_OLD, min(jobspy.HOURS_OLD, args.hours))
+    last = state.load_last_run()
+    hours = jobspy.lookback_hours(last)
+    if last is not None:
+        print(f"Last scrape finished {last.astimezone().strftime('%Y-%m-%d %H:%M')}; "
+              f"asking boards for the last {hours}h.")
+    return hours
 
 
 def _build_embedder(conf: "cfg.Config"):

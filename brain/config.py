@@ -125,6 +125,10 @@ class Config:
     embed_model: str = ""
     # Job-alert mailbox to scan (IMAP) — see sources/email_alerts.py.
     email_alerts: EmailAlerts | None = None
+    # Runtime, not from config.json: how many hours back the JobSpy boards are
+    # asked for. run.py sets it from the last-run state (or --hours); 0 means
+    # the adapter's full default window.
+    lookback_hours: int = 0
     # Per-source overrides from the optional `sources` block. Only keys the user
     # explicitly set appear here; everything else takes the registry default
     # (ON for every board except those marked default_on=False).

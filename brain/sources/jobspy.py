@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Iterator
+from datetime import datetime, timezone
 
 JOBSPY_SITES = ("indeed", "linkedin", "glassdoor", "zip_recruiter", "google")
 JOBSPY_LABELS = {
@@ -26,7 +27,9 @@ JOBSPY_LABELS = {
     "zip_recruiter": "ZipRecruiter", "google": "Google Jobs",
 }
 RESULTS_WANTED = 15
-HOURS_OLD = 168                  # one week
+HOURS_OLD = 168                  # the widest window: one week (first run, or a long gap)
+MIN_HOURS_OLD = 24               # never narrower than a day: boards date coarsely
+OVERLAP_HOURS = 6                # re-cover the tail of the previous window
 JOBSPY_PAUSE = 2                 # politeness between JobSpy calls
 MAX_EXTRA_LOCATIONS = 40         # each adds queries×sites scrape calls — bound the run
                                  # (high enough to hold an expanded region like "EU")
@@ -52,8 +55,34 @@ def _warn(msg: str) -> None:
     print(f"  ! {msg}", file=sys.stderr, flush=True)
 
 
+def lookback_hours(last_run: datetime | None, now: datetime | None = None) -> int:
+    """How far back to ask the boards: the gap since the last scrape plus an
+    overlap, clamped to [MIN_HOURS_OLD, HOURS_OLD]. No last run = the full week.
+    Idempotency (state.already_scored + dashboard exclusion) makes the overlap
+    free, and a narrow window is what lets the candidate cap stop binding."""
+    if last_run is None:
+        return HOURS_OLD
+    now = now or datetime.now(timezone.utc)
+    if last_run.tzinfo is None:
+        last_run = last_run.replace(tzinfo=timezone.utc)
+    gap = (now - last_run).total_seconds() / 3600
+    if gap < 0:
+        return HOURS_OLD  # clock went backwards: don't trust it, be generous
+    return int(max(MIN_HOURS_OLD, min(HOURS_OLD, gap + OVERLAP_HOURS)))
+
+
+def _hours_old(conf) -> int:
+    """The window for this run: a positive `lookback_hours` on the config (set
+    by run.py from the last-run state or --hours), else the full week."""
+    hours = getattr(conf, "lookback_hours", 0)
+    if isinstance(hours, int) and not isinstance(hours, bool) and 0 < hours <= HOURS_OLD:
+        return hours
+    return HOURS_OLD
+
+
 def scrape_jobspy(search_term: str, site: str, country: str, city: str,
-                  is_remote: bool, location_override: str | None = None) -> Iterator[dict]:
+                  is_remote: bool, location_override: str | None = None,
+                  hours_old: int = HOURS_OLD) -> Iterator[dict]:
     """One JobSpy query against one site. Yields nothing on any error (logged)."""
     if site not in JOBSPY_SITES:
         _warn(f"Unsupported JobSpy site: {site}")
@@ -62,12 +91,12 @@ def scrape_jobspy(search_term: str, site: str, country: str, city: str,
     tag = location_override or (location or "anywhere")
     try:
         from jobspy import scrape_jobs  # imported lazily so non-brain code needs no dep
-        print(f"  JobSpy [{site}] \"{search_term}\" ({tag})...", flush=True)
+        print(f"  JobSpy [{site}] \"{search_term}\" ({tag}, last {hours_old}h)...", flush=True)
         kwargs: dict = {
             "site_name": [site],
             "search_term": search_term,
             "results_wanted": RESULTS_WANTED,
-            "hours_old": HOURS_OLD,
+            "hours_old": hours_old,
             "description_format": "markdown",
         }
         if is_remote:
@@ -160,8 +189,8 @@ def _extra_locations(conf, sites: list[str]) -> Iterator[dict]:
         country = parts[-1] if parts else ""
         for query in search.queries:
             for site in sites:
-                yield from scrape_jobspy(query, site, country, "",
-                                         is_remote, location_override=loc)
+                yield from scrape_jobspy(query, site, country, "", is_remote,
+                                         location_override=loc, hours_old=_hours_old(conf))
                 time.sleep(JOBSPY_PAUSE)
 
 
@@ -173,15 +202,18 @@ def collect_jobspy(conf) -> Iterator[dict]:
     search = conf.search
     is_remote = search.remote_preference == "remote-only"
 
+    hours = _hours_old(conf)
     base_calls = len(search.queries) * len(sites)
     print(f"  Search plan: {len(search.queries)} search term(s) × "
-          f"{len(sites)} board(s) = {base_calls} board calls.", flush=True)
+          f"{len(sites)} board(s) = {base_calls} board calls, "
+          f"postings from the last {hours}h.", flush=True)
     if base_calls:
         print(f"  Each board call asks for up to {RESULTS_WANTED} recent jobs; "
               f"JobScout waits {JOBSPY_PAUSE}s between calls.", flush=True)
     for query in search.queries:
         for site in sites:
-            yield from scrape_jobspy(query, site, search.country, search.city, is_remote)
+            yield from scrape_jobspy(query, site, search.country, search.city, is_remote,
+                                     hours_old=hours)
             time.sleep(JOBSPY_PAUSE)
 
     if conf.extra_jobspy_locations:

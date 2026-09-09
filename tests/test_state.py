@@ -40,11 +40,32 @@ class TestPersistence(unittest.TestCase):
         ST.STATE_DIR = self.dir
         ST.SCORED_FILE = self.dir / "scored.json"
         ST.PENDING_FILE = self.dir / "pending.json"
+        self._orig_last = ST.LAST_RUN_FILE
+        ST.LAST_RUN_FILE = self.dir / "last_run.json"
 
     def tearDown(self):
         ST.STATE_DIR = self._orig_dir
         ST.SCORED_FILE = self._orig_file
         ST.PENDING_FILE = self._orig_pending
+        ST.LAST_RUN_FILE = self._orig_last
+
+    def test_last_run_missing_is_none(self):
+        self.assertIsNone(ST.load_last_run())
+
+    def test_last_run_roundtrip_is_aware_utc(self):
+        from datetime import datetime, timezone
+        when = datetime(2026, 9, 9, 12, 30, tzinfo=timezone.utc)
+        ST.save_last_run(when)
+        self.assertEqual(ST.load_last_run(), when)
+
+    def test_last_run_corrupt_or_naive(self):
+        ST.LAST_RUN_FILE.write_text("{not json", encoding="utf-8")
+        self.assertIsNone(ST.load_last_run())
+        ST.LAST_RUN_FILE.write_text('{"scraped_at": "2026-09-09T12:30:00"}', encoding="utf-8")
+        loaded = ST.load_last_run()
+        self.assertIsNotNone(loaded.tzinfo)   # naive timestamps are read as UTC
+        ST.LAST_RUN_FILE.write_text('{"scraped_at": "yesterday"}', encoding="utf-8")
+        self.assertIsNone(ST.load_last_run())
 
     def test_missing_file_is_empty(self):
         self.assertEqual(ST.load_scored(), {})

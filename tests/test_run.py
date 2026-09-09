@@ -227,6 +227,8 @@ class TestPipelineOrdering(unittest.TestCase):
         ST.STATE_DIR = self.dir
         ST.SCORED_FILE = self.dir / "scored.json"
         ST.PENDING_FILE = self.dir / "pending.json"
+        self._last_run = ST.LAST_RUN_FILE
+        ST.LAST_RUN_FILE = self.dir / "last_run.json"
 
         # Record the order of the two durability writes, calling through so the
         # pipeline still behaves for real.
@@ -259,6 +261,7 @@ class TestPipelineOrdering(unittest.TestCase):
     def tearDown(self):
         (ST.STATE_DIR, ST.SCORED_FILE, ST.PENDING_FILE,
          ST.save_pending, ST.save_scored) = self._state
+        ST.LAST_RUN_FILE = self._last_run
         for (mod, name), orig in self._mods.items():
             setattr(mod, name, orig)
 
@@ -282,6 +285,22 @@ class TestPipelineOrdering(unittest.TestCase):
         self.assertIsNone(outcome)
         self.assertEqual(self.order, [])  # no publish, no scored pollution
         self.assertFalse(ST.SCORED_FILE.exists())
+        # ...except the scrape time: the boards WERE asked, so the next run
+        # may narrow its window regardless of what happened after.
+        self.assertIsNotNone(ST.load_last_run())
+
+    def test_scrape_time_recorded_after_collect(self):
+        self.assertIsNone(ST.load_last_run())
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        self.assertIsNotNone(ST.load_last_run())
+
+    def test_empty_scrape_does_not_advance_the_window(self):
+        run.sources.collect = lambda *a, **k: []
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        rc, outcome = run._run_pipeline(self._conf(), args)
+        self.assertEqual((rc, outcome), (1, "failure"))
+        self.assertIsNone(ST.load_last_run())
 
     def test_every_judge_call_failing_reports_run_failure(self):
         run.Judge = _FailingJudge
@@ -290,6 +309,32 @@ class TestPipelineOrdering(unittest.TestCase):
         self.assertEqual((rc, outcome), (1, "failure"))
         self.assertEqual(self.order, [])
         self.assertFalse(ST.SCORED_FILE.exists())
+
+
+class TestLookback(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self._orig = (ST.STATE_DIR, ST.LAST_RUN_FILE)
+        ST.STATE_DIR, ST.LAST_RUN_FILE = self.dir, self.dir / "last_run.json"
+
+    def tearDown(self):
+        ST.STATE_DIR, ST.LAST_RUN_FILE = self._orig
+
+    def test_first_run_is_the_full_week(self):
+        from sources import jobspy
+        self.assertEqual(run._lookback(SimpleNamespace(hours=0)), jobspy.HOURS_OLD)
+
+    def test_recent_run_narrows_the_window(self):
+        from sources import jobspy
+        ST.save_last_run()
+        self.assertEqual(run._lookback(SimpleNamespace(hours=0)), jobspy.MIN_HOURS_OLD)
+
+    def test_explicit_hours_wins_but_is_clamped(self):
+        from sources import jobspy
+        ST.save_last_run()
+        self.assertEqual(run._lookback(SimpleNamespace(hours=48)), 48)
+        self.assertEqual(run._lookback(SimpleNamespace(hours=5)), jobspy.MIN_HOURS_OLD)
+        self.assertEqual(run._lookback(SimpleNamespace(hours=9999)), jobspy.HOURS_OLD)
 
 
 if __name__ == "__main__":
