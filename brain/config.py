@@ -75,6 +75,9 @@ class Config:
     # each post) — see sources/newsletter.py. Distinct from extra_rss, where
     # each entry is itself one job.
     newsletter_feeds: list[str] = field(default_factory=list)
+    # Ollama embedding model for the semantic prefilter rerank ("" = keyword
+    # ranking only). Missing/unpulled model fails soft to keywords.
+    embed_model: str = ""
     # Per-source overrides from the optional `sources` block. Only keys the user
     # explicitly set appear here; everything else takes the registry default
     # (ON for every board except those marked default_on=False).
@@ -203,4 +206,5 @@ def load() -> Config:
         sources=_source_toggles(raw.get("sources")),
         watch_companies=_str_list(raw.get("watch_companies")),
         newsletter_feeds=_str_list(raw.get("newsletter_feeds")),
+        embed_model=str(raw.get("embed_model") or "").strip(),
     )

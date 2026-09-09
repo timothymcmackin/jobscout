@@ -252,7 +252,7 @@ class TestPipelineOrdering(unittest.TestCase):
         run.dash.exclusion = lambda base: run.dash.Exclusion(set(), [])
         run.dash.ingest = lambda base, rows: {"added": len(rows), "skipped": 0}
         run.dash.reject = lambda base, items: {"added": len(items)}
-        run.heuristic.rank = lambda jobs, queries, top: jobs
+        run.heuristic.rank = lambda jobs, queries, top, **kw: jobs
         run.fetch.fetch_posting_text_cached = lambda url: "posting text"
         run.Judge = _FakeJudge
 

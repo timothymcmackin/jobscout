@@ -41,6 +41,7 @@ sys.path.insert(0, _REPO_ROOT)   # so `ats` (the optional CV scorer) imports as 
 
 import config as cfg          # noqa: E402
 import dashboard as dash      # noqa: E402
+import embed                  # noqa: E402
 import fetch                  # noqa: E402
 import heuristic              # noqa: E402
 import notify                 # noqa: E402
@@ -208,9 +209,15 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
         print("Nothing new to judge.")
         return 0, "none"
 
-    # 5. heuristic prefilter -> top N
-    candidates = heuristic.rank(jobs, conf.search.queries, args.top)
-    print(f"Candidates after heuristic prefilter (top {args.top}): {len(candidates)}")
+    # 5. heuristic prefilter -> top N (keyword echo, plus a semantic rerank
+    #    when an embedding model is configured and answering)
+    embedder = _build_embedder(conf)
+    candidates = heuristic.rank(jobs, conf.search.queries, args.top, embedder=embedder,
+                                seniority=getattr(conf.search, "seniority", ""))
+    rescued = sum(1 for j in candidates
+                  if "_sim" in j and j["_score"] < heuristic.EMBED_WEIGHT + heuristic.PREFILTER_THRESHOLD)
+    print(f"Candidates after heuristic prefilter (top {args.top}): {len(candidates)}"
+          + (f" ({rescued} with no keyword hit, kept on meaning)" if embedder and rescued else ""))
     if not candidates:
         print("No candidates cleared the heuristic prefilter.")
         return 0, "none"
@@ -309,6 +316,21 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
     state.save_scored(scored)
     # Binary outcome only — the body carries no count, just new-vs-none.
     return 0, ("new" if (added or 0) > 0 else "none")
+
+
+def _build_embedder(conf: "cfg.Config"):
+    """The semantic-rerank embedder, or None (and one line) when no model is
+    configured or Ollama can't serve it — the keyword prefilter then runs alone."""
+    model = getattr(conf, "embed_model", "")
+    if not model:
+        return None
+    embedder = embed.Embedder(model, conf.ollama_base)
+    if not embedder.available():
+        print(f"! Semantic rerank off: embedding model {model!r} didn't "
+              f"answer (pull it with: ollama pull {model}).", file=sys.stderr)
+        return None
+    print(f"Semantic rerank on ({model}).")
+    return embedder
 
 
 def _build_cv_scorer(conf: "cfg.Config") -> CVScorer | None:
