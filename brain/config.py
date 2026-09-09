@@ -71,6 +71,10 @@ class Config:
     # Company ATS boards to poll directly (Greenhouse/Ashby/Lever URLs or
     # "<ats>:<slug>" entries) — see sources/ats.py.
     watch_companies: list[str] = field(default_factory=list)
+    # RSS/Atom feeds whose entries are job ROUNDUPS (one row per link inside
+    # each post) — see sources/newsletter.py. Distinct from extra_rss, where
+    # each entry is itself one job.
+    newsletter_feeds: list[str] = field(default_factory=list)
     # Per-source overrides from the optional `sources` block. Only keys the user
     # explicitly set appear here; everything else takes the registry default
     # (ON for every board except those marked default_on=False).
@@ -198,4 +202,5 @@ def load() -> Config:
         ntfy=parse_ntfy(raw.get("ntfy")),
         sources=_source_toggles(raw.get("sources")),
         watch_companies=_str_list(raw.get("watch_companies")),
+        newsletter_feeds=_str_list(raw.get("newsletter_feeds")),
     )

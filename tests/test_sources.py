@@ -18,7 +18,9 @@ from sources import himalayas as HIMALAYAS
 from sources import hn_jobs as HN_JOBS
 from sources import http as HTTP
 from sources import jobicy as JOBICY
+from sources import joblinks as JL
 from sources import jobspy as JOBSPY
+from sources import newsletter as NL
 from sources import remoteok as REMOTEOK
 from sources import remotive as REMOTIVE
 from sources import rss as RSS
@@ -600,6 +602,117 @@ class TestAtsWatchlist(unittest.TestCase):
                         cv_path=None, dashboard_port=1, extra_rss=[],
                         extra_jobspy_locations=[], profile_text="p")
         self.assertEqual(conf.watch_companies, [])
+
+
+class TestJobLinks(unittest.TestCase):
+    def test_is_job_link_by_host_path_or_subdomain(self):
+        yes = ("https://job-boards.greenhouse.io/reddit/jobs/1",
+               "https://jobs.ashbyhq.com/notion/abc",
+               "https://ghc.wd1.myworkdayjobs.com/en-US/x/job/Writer_R1",
+               "https://www.linkedin.com/jobs/view/4461192507",
+               "https://careers.airbnb.com/positions/8171646",
+               "https://example.com/careers/technical-writer",
+               "https://acme.com/jobs/123")
+        no = ("https://job-boards.greenhouse.io/",          # a board root, not a posting
+              "https://www.linkedin.com/login",
+              "https://substackcdn.com/image/x.png",
+              "https://example.com/blog/how-to-write",
+              "mailto:jobs@example.com", "ftp://x/jobs/1", "", "https://")
+        for url in yes:
+            self.assertTrue(JL.is_job_link(url), url)
+        for url in no:
+            self.assertFalse(JL.is_job_link(url), url)
+
+    def test_company_from_url(self):
+        cases = {
+            "https://job-boards.greenhouse.io/li-thermal-works/jobs/1": "Li Thermal Works",
+            "https://jobs.lever.co/terrahq/x": "Terrahq",
+            "https://ghc.wd1.myworkdayjobs.com/en-US/x/job/R1": "Ghc",
+            "https://careers-aptiveresources.icims.com/jobs/1/job": "Aptiveresources",
+            "https://acme.bamboohr.com/careers/12": "Acme",
+            "https://www.linkedin.com/jobs/view/1": "",
+        }
+        for url, expected in cases.items():
+            self.assertEqual(JL.company_from_url(url), expected, url)
+
+    def test_split_title_company(self):
+        self.assertEqual(JL.split_title_company("Senior Technical Writer — Acme"),
+                         ("Senior Technical Writer", "Acme"))
+        self.assertEqual(JL.split_title_company("Writer | Globex"), ("Writer", "Globex"))
+        self.assertEqual(JL.split_title_company("Writer at Initech"), ("Writer", "Initech"))
+        self.assertEqual(JL.split_title_company("Docs Lead"), ("Docs Lead", ""))
+        self.assertEqual(JL.split_title_company("  "), ("", ""))
+        # Only the FIRST dash splits, so a dashed title keeps its tail.
+        self.assertEqual(JL.split_title_company("A — B — C"), ("A", "B — C"))
+
+    def test_extract_job_links_with_context_and_dedup(self):
+        html = (b'<ul><li><p><a href="https://job-boards.greenhouse.io/fictiv/jobs/1">'
+                b'<span>Content Writer &#8212; Fictiv</span></a><span> &#8212; Remote - USA'
+                b'</span></p></li>'
+                b'<li><a href="https://job-boards.greenhouse.io/fictiv/jobs/1">dup</a></li>'
+                b'<li><a href="https://example.com/blog">not a job</a></li>'
+                b'<script>document.write("<a href=https://x.com/jobs/9>e</a>")</script></ul>')
+        links = JL.extract_job_links(html)
+        self.assertEqual(len(links), 1)
+        self.assertEqual(links[0]["url"], "https://job-boards.greenhouse.io/fictiv/jobs/1")
+        self.assertEqual(links[0]["text"], "Content Writer — Fictiv")
+        self.assertEqual(links[0]["context"], "— Remote - USA")
+
+    def test_extract_caps_link_count(self):
+        html = "".join(f'<a href="https://acme.com/jobs/{i}">j{i}</a>'
+                       for i in range(JL.MAX_LINKS_PER_DOCUMENT + 50))
+        self.assertEqual(len(JL.extract_job_links(html)), JL.MAX_LINKS_PER_DOCUMENT)
+
+
+class TestNewsletter(unittest.TestCase):
+    FEED = (b'<?xml version="1.0"?><rss xmlns:content="http://purl.org/rss/1.0/modules/content/">'
+            b'<channel><title>Working Notes</title>'
+            b'<item><title>US openings</title><link>https://n.example/p/us</link>'
+            b'<pubDate>Tue, 08 Sep 2026 12:00:00 GMT</pubDate>'
+            b'<content:encoded><![CDATA[' + b'x' * 400 +
+            b'<ul><li><p><a href="https://job-boards.greenhouse.io/fictiv/jobs/1">'
+            b'Content Writer &#8212; Fictiv</a><span> &#8212; Remote - USA</span></p></li>'
+            b'<li><a href="https://ghc.wd1.myworkdayjobs.com/x/job/R1">Tech Writer</a></li>'
+            b'<li><a href="https://acme.com/jobs/7"></a></li>'
+            b'<li><a href="https://docs.google.com/spreadsheets/d/1">full list</a></li>'
+            b'</ul>]]></content:encoded></item>'
+            b'<item><title>Teaser only</title><link>https://n.example/p/teaser</link>'
+            b'<description>short</description></item>'
+            b'</channel></rss>')
+
+    def test_one_row_per_job_link_not_per_entry(self):
+        page = F.SafeResponse(200, {"Content-Type": "text/html"},
+                              b'<a href="https://jobs.lever.co/acme/1">Docs Lead at Acme</a>')
+        with patch.object(F, "fetch_feed_bytes", return_value=self.FEED), \
+                patch.object(F, "fetch_url_safe", return_value=page) as fetched, quiet():
+            rows = list(NL.scrape_newsletter("https://n.example/feed"))
+        self.assertEqual([r["title"] for r in rows],
+                         ["Content Writer", "Tech Writer", "Docs Lead"])
+        self.assertEqual(rows[0]["company"], "Fictiv")
+        self.assertEqual(rows[0]["location"], "Remote - USA")
+        self.assertEqual(rows[0]["date"], "2026-09-08")
+        self.assertEqual(rows[0]["source"], "Newsletter/Working Notes")
+        self.assertEqual(rows[1]["company"], "Ghc")          # from the URL
+        self.assertEqual(rows[2]["company"], "Acme")         # from "at"
+        # The teaser entry fell back to fetching its own page — once.
+        self.assertEqual(fetched.call_count, 1)
+        self.assertEqual(fetched.call_args[0][0], "https://n.example/p/teaser")
+
+    def test_bad_feed_is_non_fatal(self):
+        with patch.object(F, "fetch_feed_bytes", return_value=None), quiet() as out:
+            self.assertEqual(list(NL.scrape_newsletter("https://n.example/feed")), [])
+        self.assertIn("unreachable", out.getvalue())
+        with patch.object(F, "fetch_feed_bytes", side_effect=RuntimeError("x")), quiet():
+            self.assertEqual(list(NL.scrape_newsletter("https://n.example/feed")), [])
+
+    def test_registered_and_active_only_when_configured(self):
+        spec = SOURCE_BY_KEY["newsletter"]
+        self.assertFalse(spec.active(_conf(newsletter_feeds=[])))
+        self.assertTrue(spec.active(_conf(newsletter_feeds=["https://n.example/feed"])))
+        conf = C.Config(model="m", ollama_base="http://o", search=C.Search(),
+                        cv_path=None, dashboard_port=1, extra_rss=[],
+                        extra_jobspy_locations=[], profile_text="p")
+        self.assertEqual(conf.newsletter_feeds, [])
 
 
 class TestUserRss(unittest.TestCase):

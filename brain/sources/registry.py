@@ -15,6 +15,7 @@ from .himalayas import collect_himalayas
 from .hn_jobs import collect_hn_jobs
 from .jobicy import collect_jobicy
 from .jobspy import collect_jobspy
+from .newsletter import collect_newsletters
 from .remoteok import collect_remoteok
 from .remotive import collect_remotive
 from .rss import collect_rss
@@ -47,6 +48,9 @@ SOURCES = (
     # empty list is skipped rather than reported as a degraded source.
     SourceSpec("rss", "User RSS feeds", collect_rss,
                active=lambda conf: bool(conf.extra_rss)),
+    # Roundup newsletters: one row per job LINKED from each post.
+    SourceSpec("newsletter", "Job newsletters", collect_newsletters,
+               active=lambda conf: bool(getattr(conf, "newsletter_feeds", None))),
     # Company boards the user chose to watch (Greenhouse/Ashby/Lever).
     SourceSpec("ats", "Company ATS watchlist", collect_ats,
                active=lambda conf: bool(getattr(conf, "watch_companies", None))),
