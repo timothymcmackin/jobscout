@@ -289,6 +289,62 @@ class TestPipelineOrdering(unittest.TestCase):
         # may narrow its window regardless of what happened after.
         self.assertIsNotNone(ST.load_last_run())
 
+    def test_triage_skips_the_main_model_for_a_clear_no(self):
+        jobs = [{"url": f"https://x.com/{i}", "title": t, "company": "C", "description": "d"}
+                for i, t in enumerate(("Barista", "Writer"))]
+        run.sources.collect = lambda *a, **k: [dict(j) for j in jobs]
+        main_asked = []
+
+        class Main(_FakeJudge):
+            def judge(self, job):
+                main_asked.append(job["title"])
+                return {"verdict": "match", "score": 90, "why": "good fit"}
+
+        triage = _Triage({"Barista": {"verdict": "no", "score": 3, "why": "coffee"}})
+        run.Judge = Main
+        orig = run._build_triage
+        run._build_triage = lambda conf, reasons: triage
+        try:
+            args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+            rc, outcome = run._run_pipeline(self._conf(), args)
+        finally:
+            run._build_triage = orig
+        self.assertEqual((rc, outcome), (0, "new"))
+        self.assertEqual(triage.asked, ["Barista", "Writer"])
+        self.assertEqual(main_asked, ["Writer"])
+        scored = ST.load_scored()
+        self.assertEqual(scored["https://x.com/0"]["verdict"], "no")
+        self.assertEqual(scored["https://x.com/1"]["verdict"], "match")
+
+    def test_posting_pages_are_fetched_concurrently_in_order(self):
+        import threading
+        import time as _time
+        jobs = [{"url": f"https://x.com/{i}", "title": f"T{i}", "company": "C", "description": "d"}
+                for i in range(4)]
+        run.sources.collect = lambda *a, **k: [dict(j) for j in jobs]
+        threads: set[str] = set()
+
+        def fetch(url):
+            threads.add(threading.current_thread().name)
+            _time.sleep(0.02)
+            return f"text for {url}"
+
+        run.fetch.fetch_posting_text_cached = fetch
+        seen_text = []
+
+        class Main(_FakeJudge):
+            def judge(self, job):
+                seen_text.append(job["_posting_text"])
+                return {"verdict": "match", "score": 90, "why": "ok"}
+
+        run.Judge = Main
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        self.assertGreater(len(threads), 1)
+        self.assertTrue(all(n.startswith("jobscout-fetch") for n in threads))
+        # Each job got ITS page text, in candidate order.
+        self.assertEqual(seen_text, [f"d\n\ntext for https://x.com/{i}" for i in range(4)])
+
     def test_scrape_time_recorded_after_collect(self):
         self.assertIsNone(ST.load_last_run())
         args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
@@ -309,6 +365,63 @@ class TestPipelineOrdering(unittest.TestCase):
         self.assertEqual((rc, outcome), (1, "failure"))
         self.assertEqual(self.order, [])
         self.assertFalse(ST.SCORED_FILE.exists())
+
+
+class _Triage:
+    """A scripted triage model: verdict/score per title, or an error."""
+    def __init__(self, table):
+        self.table, self.asked = table, []
+
+    def warmup(self):
+        return True
+
+    def judge(self, job):
+        self.asked.append(job["title"])
+        return self.table.get(job["title"])
+
+
+class _Main(_Triage):
+    def judge(self, job):
+        self.asked.append(job["title"])
+        return {"verdict": "match", "score": 80, "why": "main"}
+
+
+class TestTwoStageJudge(unittest.TestCase):
+    def test_only_a_confident_triage_no_is_final(self):
+        triage = _Triage({
+            "Barista": {"verdict": "no", "score": 5, "why": "not a fit"},
+            "Borderline": {"verdict": "no", "score": run.TRIAGE_NO_BELOW, "why": "hmm"},
+            "Writer": {"verdict": "maybe", "score": 60, "why": "look"},
+            "Broken": None,
+        })
+        main = _Main({})
+        out = {t: run._judge_two_stage(main, triage, {"title": t})
+               for t in ("Barista", "Borderline", "Writer", "Broken", "Unknown")}
+        self.assertEqual(out["Barista"]["verdict"], "no")
+        self.assertTrue(out["Barista"]["triaged"])
+        # Everything else went to the main model — including a triage error.
+        self.assertEqual(main.asked, ["Borderline", "Writer", "Broken", "Unknown"])
+        for title in ("Borderline", "Writer", "Broken", "Unknown"):
+            self.assertEqual(out[title]["why"], "main")
+            self.assertNotIn("triaged", out[title])
+
+    def test_no_triage_means_the_main_model_alone(self):
+        main = _Main({})
+        self.assertEqual(run._judge_two_stage(main, None, {"title": "X"})["why"], "main")
+
+    def test_build_triage_only_when_configured_and_different(self):
+        conf = SimpleNamespace(model="big", ollama_base="http://o", profile_text="p",
+                               triage_model="")
+        self.assertIsNone(run._build_triage(conf, []))
+        conf.triage_model = "big"
+        self.assertIsNone(run._build_triage(conf, []))
+        conf.triage_model = "small"
+        orig = run.Judge
+        run.Judge = _FakeJudge
+        try:
+            self.assertIsNotNone(run._build_triage(conf, []))
+        finally:
+            run.Judge = orig
 
 
 class TestLookback(unittest.TestCase):

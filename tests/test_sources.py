@@ -236,6 +236,43 @@ class TestRegistry(unittest.TestCase):
         rows = self._collect_with((SRC.SourceSpec("one", "One", collector),))
         self.assertEqual([row["title"] for row in rows], ["Analyst"])
 
+    def test_boards_run_concurrently_but_fold_in_registry_order(self):
+        import threading
+        import time as _time
+        started = threading.Barrier(2, timeout=5)   # both boards must be live at once
+
+        def slow(_conf):
+            started.wait()
+            _time.sleep(0.05)
+            yield {"title": "Slow", "company": "S", "url": "https://example.com/slow"}
+
+        def fast(_conf):
+            started.wait()
+            yield {"title": "Fast", "company": "F", "url": "https://example.com/fast"}
+
+        rows = self._collect_with((SRC.SourceSpec("slow", "Slow", slow),
+                                   SRC.SourceSpec("fast", "Fast", fast)))
+        # Registry order, not finishing order — for rows AND health.
+        self.assertEqual([r["title"] for r in rows], ["Slow", "Fast"])
+        self.assertEqual([h["key"] for h in SRC.HEALTH], ["slow", "fast"])
+
+    def test_worker_count_is_bounded(self):
+        import threading
+        seen: set[str] = set()
+        lock = threading.Lock()
+
+        def board(_conf):
+            with lock:
+                seen.add(threading.current_thread().name)
+            yield {"title": "T", "company": "C", "url": "https://example.com/1"}
+
+        specs = tuple(SRC.SourceSpec(f"b{i}", f"B{i}", (lambda i: lambda c: board(c))(i))
+                      for i in range(SRC.MAX_WORKERS * 3))
+        rows = self._collect_with(specs)
+        self.assertEqual(len(rows), SRC.MAX_WORKERS * 3)
+        self.assertLessEqual(len(seen), SRC.MAX_WORKERS)
+        self.assertTrue(all(name.startswith("jobscout-src") for name in seen))
+
     def test_result_cap_is_applied_during_iteration(self):
         produced: list[int] = []
 

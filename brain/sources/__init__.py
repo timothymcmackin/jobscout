@@ -4,16 +4,27 @@ Every source is wrapped so one bad board (a format change, a timeout, a dead
 feed) logs a warning and is skipped — a run never crashes on a source. Every
 yielded row is hostile: normalize_job caps and validates it here before anything
 downstream sees it.
+
+Boards are collected CONCURRENTLY (a small thread pool): the JobSpy pass alone
+is minutes of paced calls, while every API/feed board is a second or two, so
+running them side by side makes the scrape take about as long as its slowest
+member instead of the sum. Each board's rows are gathered in its own worker
+and folded into the result — and into HEALTH — in registry order on the main
+thread, so output and health are deterministic whatever the finishing order.
 """
 
 from __future__ import annotations
 
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 
 from .base import Job, SourceSpec, normalize_job
 from .registry import SOURCE_BY_KEY, SOURCES
 
 MAX_RESULTS_PER_SOURCE = 10_000
+# Concurrent boards. Each is one HTTP client at a time; JobSpy paces itself.
+MAX_WORKERS = 6
 
 # --- per-run source health ----------------------------------------------------
 # A dead board does not raise — it just yields less. A feed URL that now serves
@@ -71,11 +82,54 @@ def health_summary() -> str:
     return "\n".join(lines)
 
 
-def collect(conf) -> list[Job]:
-    """Run enabled registry adapters and normalize their hostile output."""
-    jobs: list[Job] = []
+@dataclass
+class _Yield:
+    """What one board produced, gathered in its worker."""
+    jobs: list[Job] = field(default_factory=list)
+    invalid: int = 0
+    with_company: int = 0
+
+
+def _collect_one(source: SourceSpec, conf) -> _Yield:
+    """Drain one adapter, normalizing every hostile row. Never raises: a
+    failure mid-stream keeps the rows already gathered and logs the error."""
+    out = _Yield()
+    collected = 0
+    rows = None
+    print(f"=== {source.label} ===", flush=True)
+    try:
+        rows = iter(source.collect(conf))
+        for raw in rows:
+            collected += 1
+            job = normalize_job(raw, source.label)
+            if job is None:
+                out.invalid += 1
+            else:
+                out.jobs.append(job)
+                if job["company"].strip():
+                    out.with_company += 1
+            if collected >= MAX_RESULTS_PER_SOURCE:
+                _warn(f"{source.label} reached the "
+                      f"{MAX_RESULTS_PER_SOURCE}-row cap; stopping")
+                break
+    except Exception as exc:  # noqa: BLE001 -- one board must not stop a run
+        _warn(f"{source.label} failed: {exc!r}")
+    finally:
+        close = getattr(rows, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 -- cleanup cannot stop the run
+                pass
+    if out.invalid:
+        _warn(f"{source.label} skipped {out.invalid} invalid row(s)")
+    return out
+
+
+def _enabled(conf) -> list[SourceSpec]:
+    """The sources this run collects, in registry order, one per collector."""
+    enabled: list[SourceSpec] = []
     seen_collectors: set[int] = set()
-    HEALTH.clear()
     for source in SOURCES:
         if not conf.source_on(source.key):
             continue
@@ -85,40 +139,24 @@ def collect(conf) -> list[Job]:
         if collector_id in seen_collectors:
             continue
         seen_collectors.add(collector_id)
-        print(f"=== {source.label} ===", flush=True)
-        invalid = 0
-        collected = 0
-        usable = 0
-        with_company = 0
-        rows = None
-        try:
-            rows = iter(source.collect(conf))
-            for raw in rows:
-                collected += 1
-                job = normalize_job(raw, source.label)
-                if job is None:
-                    invalid += 1
-                else:
-                    jobs.append(job)
-                    usable += 1
-                    if job["company"].strip():
-                        with_company += 1
-                if collected >= MAX_RESULTS_PER_SOURCE:
-                    _warn(f"{source.label} reached the "
-                          f"{MAX_RESULTS_PER_SOURCE}-row cap; stopping")
-                    break
-        except Exception as exc:  # noqa: BLE001 -- one board must not stop a run
-            _warn(f"{source.label} failed: {exc!r}")
-        finally:
-            close = getattr(rows, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:  # noqa: BLE001 -- cleanup cannot stop the run
-                    pass
-        if invalid:
-            _warn(f"{source.label} skipped {invalid} invalid row(s)")
-        _record_health(source, usable, invalid, with_company)
+        enabled.append(source)
+    return enabled
+
+
+def collect(conf) -> list[Job]:
+    """Run enabled registry adapters concurrently and normalize their hostile
+    output. Rows and health are folded in REGISTRY order, not finishing order."""
+    jobs: list[Job] = []
+    HEALTH.clear()
+    enabled = _enabled(conf)
+    if not enabled:
+        return jobs
+    workers = max(1, min(MAX_WORKERS, len(enabled)))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="jobscout-src") as pool:
+        results = list(pool.map(lambda s: _collect_one(s, conf), enabled))
+    for source, produced in zip(enabled, results):
+        jobs.extend(produced.jobs)
+        _record_health(source, len(produced.jobs), produced.invalid, produced.with_company)
     return jobs
 
 
@@ -152,6 +190,7 @@ __all__ = [
     "HEALTH",
     "Job",
     "MAX_RESULTS_PER_SOURCE",
+    "MAX_WORKERS",
     "MIN_COMPANY_RATE",
     "SOURCE_BY_KEY",
     "SOURCES",

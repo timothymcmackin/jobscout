@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 _BRAIN_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +54,10 @@ from ats.cv import CVError, load_cv_text  # noqa: E402
 from ats.scorer import CVScorer           # noqa: E402
 
 DEFAULT_TOP = 30
+FETCH_WORKERS = 6            # concurrent posting-page fetches
+# A triage-model 'no' below this score is final; anything else — a higher
+# 'no', a 'maybe', a 'match', an error — is re-judged by the main model.
+TRIAGE_NO_BELOW = 30
 # Max rows per publish request. MUST stay <= the dashboard's MAX_INGEST / MAX_REJECT
 # (both 500 in dashboard/server.py): a bigger batch is rejected with a 400, which
 # would wedge the outbox forever once it grew past the limit. We chunk instead.
@@ -233,11 +238,15 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
         print("No candidates cleared the heuristic prefilter.")
         return 0, "none"
 
-    # 6. full posting text
+    # 6. full posting text — concurrently: each fetch is one bounded, pinned
+    #    request, and thirty of them in series was most of a minute of waiting.
     print("Fetching full posting text...")
     with_text = 0
-    for j in candidates:
-        text = fetch.fetch_posting_text_cached(j["url"]) if j.get("url") else None
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS, thread_name_prefix="jobscout-fetch") as pool:
+        texts = list(pool.map(
+            lambda j: fetch.fetch_posting_text_cached(j["url"]) if j.get("url") else None,
+            candidates))
+    for j, text in zip(candidates, texts):
         j["_posting_text"] = _posting_text(j, text)
         if text:
             with_text += 1
@@ -245,6 +254,7 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
 
     # 7. judge (+ optional CV-fit scoring of survivors)
     judge = Judge(conf.model, conf.ollama_base, conf.profile_text, excl.rejection_reasons)
+    triage = _build_triage(conf, excl.rejection_reasons)
     cv_scorer = _build_cv_scorer(conf)
 
     # Midpoint heartbeat: the scrape is done, the long judging pass is next.
@@ -260,12 +270,17 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
               "fail. Is Ollama running?", file=sys.stderr)
         if not args.dry_run:
             notify.notify_run(conf.ntfy, "warmup_failed")
+    if triage is not None and not triage.warmup():
+        print("! Triage model did not respond — judging everything with the main "
+              "model instead.", file=sys.stderr)
+        triage = None
 
     survivors: list[dict] = []
     rejects: list[dict] = []
     errors = 0
+    triaged_out = 0
     for i, j in enumerate(candidates, 1):
-        verdict = judge.judge(j)
+        verdict = _judge_two_stage(judge, triage, j)
         if verdict is None:
             errors += 1
             print(f"[{i}/{len(candidates)}] ERROR  {j.get('title', '')[:50]!r}")
@@ -273,6 +288,9 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
         v, sc, why = verdict["verdict"], verdict["score"], verdict["why"]
         state.record(j, v, sc, scored)
         flag = " [injection?]" if verdict.get("injection_suspected") else ""
+        if verdict.get("triaged"):
+            triaged_out += 1
+            flag += " [triage]"
         print(f"[{i}/{len(candidates)}] {v:5} {sc:3}{flag}  {j.get('title', '')[:50]!r}")
         if v == "no":
             rejects.append({"link": j.get("url", ""), "reason": why or "no",
@@ -300,7 +318,8 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
             })
 
     print(f"\nJudged {len(candidates)}: {len(survivors)} survivors, "
-          f"{len(rejects)} rejected, {errors} errors.")
+          f"{len(rejects)} rejected, {errors} errors"
+          + (f" ({triaged_out} rejected by the triage model alone)." if triage else "."))
     if errors == len(candidates):
         print("! Every judge call failed; no candidates were decided.", file=sys.stderr)
         return 1, (None if args.dry_run else "failure")
@@ -327,6 +346,29 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
     state.save_scored(scored)
     # Binary outcome only — the body carries no count, just new-vs-none.
     return 0, ("new" if (added or 0) > 0 else "none")
+
+
+def _build_triage(conf: "cfg.Config", rejection_reasons: list[str]):
+    """The optional first-pass judge (a small, fast model), or None."""
+    model = getattr(conf, "triage_model", "")
+    if not model or model == conf.model:
+        return None
+    print(f"Two-stage judging: {model} screens first, {conf.model} decides.")
+    return Judge(model, conf.ollama_base, conf.profile_text, rejection_reasons)
+
+
+def _judge_two_stage(judge, triage, job: dict) -> dict | None:
+    """Ask the triage model first; only its confident 'no' is final (marked
+    `triaged`), everything else goes to the main model. A triage error just
+    means the main model judges, so triage can only ever save work — never
+    lose a job the main model would have kept."""
+    if triage is not None:
+        first = triage.judge(job)
+        if (first is not None and first["verdict"] == "no"
+                and first["score"] < TRIAGE_NO_BELOW):
+            first["triaged"] = True
+            return first
+    return judge.judge(job)
 
 
 def _lookback(args) -> int:

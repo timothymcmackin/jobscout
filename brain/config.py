@@ -123,6 +123,9 @@ class Config:
     # Ollama embedding model for the semantic prefilter rerank ("" = keyword
     # ranking only). Missing/unpulled model fails soft to keywords.
     embed_model: str = ""
+    # Small, fast Ollama model that screens candidates before the main model
+    # ("" = single-stage). Only its confident 'no' is final.
+    triage_model: str = ""
     # Job-alert mailbox to scan (IMAP) — see sources/email_alerts.py.
     email_alerts: EmailAlerts | None = None
     # Runtime, not from config.json: how many hours back the JobSpy boards are
@@ -258,5 +261,6 @@ def load() -> Config:
         watch_companies=_str_list(raw.get("watch_companies")),
         newsletter_feeds=_str_list(raw.get("newsletter_feeds")),
         embed_model=str(raw.get("embed_model") or "").strip(),
+        triage_model=str(raw.get("triage_model") or "").strip(),
         email_alerts=parse_email_alerts(raw.get("email_alerts")),
     )
