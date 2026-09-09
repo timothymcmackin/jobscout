@@ -55,6 +55,22 @@ class Ntfy:
     server: str
     topic: str
     enabled: bool = True
+    # Access token (Authorization: Bearer) for a reserved topic / self-hosted
+    # server with auth. Without it a topic is public to anyone who knows its name.
+    token: str = ""
+    # Opt in to job titles + companies in the "new matches" ping. Honoured
+    # only when the topic is not public: see details_allowed.
+    include_details: bool = False
+
+    @property
+    def details_allowed(self) -> bool:
+        """Job details may go in a ping only when explicitly requested AND the
+        topic isn't public — a token, or a server that isn't the public
+        ntfy.sh. The privacy default of generic bodies otherwise stands."""
+        if not self.include_details:
+            return False
+        host = (urlparse(self.server).hostname or "").lower()
+        return bool(self.token) or host not in ("ntfy.sh", "www.ntfy.sh")
 
 
 @dataclass
@@ -126,6 +142,9 @@ class Config:
     # Small, fast Ollama model that screens candidates before the main model
     # ("" = single-stage). Only its confident 'no' is final.
     triage_model: str = ""
+    # macOS Notification Center pings (local to this Mac, so they may carry
+    # job titles) — see notify.desktop_notify.
+    desktop_notifications: bool = False
     # Job-alert mailbox to scan (IMAP) — see sources/email_alerts.py.
     email_alerts: EmailAlerts | None = None
     # Runtime, not from config.json: how many hours back the JobSpy boards are
@@ -168,7 +187,12 @@ def parse_ntfy(raw) -> Ntfy | None:
     parsed = urlparse(server)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return None
-    return Ntfy(server=server.rstrip("/"), topic=topic, enabled=True)
+    token = str(raw.get("token") or "").strip()
+    # A token is a single header value: no whitespace or control characters.
+    if any(ch.isspace() or ord(ch) < 32 for ch in token):
+        token = ""
+    return Ntfy(server=server.rstrip("/"), topic=topic, enabled=True, token=token,
+                include_details=raw.get("include_details") is True)
 
 
 def _source_toggles(raw) -> dict[str, bool]:
@@ -262,5 +286,6 @@ def load() -> Config:
         newsletter_feeds=_str_list(raw.get("newsletter_feeds")),
         embed_model=str(raw.get("embed_model") or "").strip(),
         triage_model=str(raw.get("triage_model") or "").strip(),
+        desktop_notifications=raw.get("desktop_notifications") is True,
         email_alerts=parse_email_alerts(raw.get("email_alerts")),
     )

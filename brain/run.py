@@ -140,21 +140,27 @@ def main(argv: list[str] | None = None) -> int:
 
     # One notification at the end covers every exit: a thrown error sends the
     # failure template, a clean finish sends new/none. `outcome` is None for a
-    # dry run (a test, nothing published — don't ping).
+    # dry run (a test, nothing published — don't ping). `report` carries this
+    # run's published matches for the opt-in detailed channels.
+    desktop = getattr(conf, "desktop_notifications", False)
+    report: dict = {}
     try:
-        rc, outcome = _run_pipeline(conf, args)
+        rc, outcome = _run_pipeline(conf, args, report)
     except Exception:
-        notify.notify_run(conf.ntfy, "failure")
+        notify.notify_run(conf.ntfy, "failure", desktop=desktop)
         raise  # keep the traceback — the failure ping says "check the terminal/log"
     if outcome is not None:
-        notify.notify_run(conf.ntfy, outcome)
+        notify.notify_run(conf.ntfy, outcome, survivors=report.get("survivors"),
+                          desktop=desktop)
     return rc
 
 
-def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
+def _run_pipeline(conf: "cfg.Config", args,
+                  report: dict | None = None) -> tuple[int, str | None]:
     """The source -> exclude -> judge -> publish pipeline. Returns
     (exit_code, notify_outcome) where outcome is 'new'/'none'/'failure', or None
-    when no notification should fire (a dry run)."""
+    when no notification should fire (a dry run). When `report` is given, its
+    'survivors' entry is filled with the matches published this run."""
     print(f"Model: {conf.model}   Dashboard: {conf.dashboard_base}")
     if not args.publish_only:
         print(f"Candidate cap: judging up to {args.top} new posting(s) this run "
@@ -344,7 +350,9 @@ def _run_pipeline(conf: "cfg.Config", args) -> tuple[int, str | None]:
         return 0, None
     added = _publish_durable(conf.dashboard_base, survivors, rejects)
     state.save_scored(scored)
-    # Binary outcome only — the body carries no count, just new-vs-none.
+    if report is not None and (added or 0) > 0:
+        report["survivors"] = survivors
+    # Binary outcome — the generic body carries no count, just new-vs-none.
     return 0, ("new" if (added or 0) > 0 else "none")
 
 
