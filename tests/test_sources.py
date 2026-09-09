@@ -12,6 +12,7 @@ import config as C
 import fetch as F
 import sources as SRC
 from sources import arbeitnow as ARBEITNOW
+from sources import ats as ATS
 from sources import base as BASE
 from sources import himalayas as HIMALAYAS
 from sources import hn_jobs as HN_JOBS
@@ -464,6 +465,141 @@ class TestExtraLocations(unittest.TestCase):
         searched = {c for c, _ in captured}
         self.assertEqual(len(searched), JOBSPY.MAX_EXTRA_LOCATIONS)
         self.assertNotIn(f"Country{JOBSPY.MAX_EXTRA_LOCATIONS}", searched)
+
+
+class TestAtsWatchlist(unittest.TestCase):
+    def _conf(self, entries, queries=("technical writer", "api documentation")):
+        return _conf(watch_companies=list(entries),
+                     search=types.SimpleNamespace(queries=list(queries)))
+
+    def test_parse_watch_entry_accepts_urls_and_explicit_form(self):
+        cases = {
+            "https://job-boards.greenhouse.io/reddit/jobs/8089959": ("greenhouse", "reddit"),
+            "https://boards.greenhouse.io/acme": ("greenhouse", "acme"),
+            "https://job-boards.eu.greenhouse.io/airship/jobs/1": ("greenhouse", "airship"),
+            "https://jobs.ashbyhq.com/notion/1fc309c8": ("ashby", "notion"),
+            "https://jobs.lever.co/terrahq/7a677b0b/apply": ("lever", "terrahq"),
+            " Lever:terrahq ": ("lever", "terrahq"),
+            "greenhouse:my-co.2": ("greenhouse", "my-co.2"),
+        }
+        for entry, expected in cases.items():
+            self.assertEqual(ATS.parse_watch_entry(entry), expected, entry)
+
+    def test_parse_watch_entry_rejects_other_hosts_and_bad_slugs(self):
+        for entry in ("https://example.com/reddit", "https://jobs.lever.co/",
+                      "workday:acme", "greenhouse:", "greenhouse:../x", "", "lever"):
+            self.assertIsNone(ATS.parse_watch_entry(entry), entry)
+
+    def test_registered_and_active_only_when_configured(self):
+        self.assertIn("ats", SOURCE_BY_KEY)
+        spec = SOURCE_BY_KEY["ats"]
+        self.assertFalse(spec.active(_conf(watch_companies=[])))
+        self.assertTrue(spec.active(_conf(watch_companies=["lever:x"])))
+
+    def test_title_filter_needs_every_meaningful_word_of_one_term(self):
+        filters = ATS.title_filter(["senior technical writer", "software documentation",
+                                    "documentation", "  "])
+        self.assertEqual(filters, [["technical", "writer"], ["software", "documentation"],
+                                   ["documentation"]])
+        keep = ("Staff Technical Writer", "Writer, Technical (API)",
+                "Documentation Engineer", "Software Documentation Lead")
+        drop = ("Senior Software Engineer", "Technical Program Manager",
+                "Writer", "Technically Minded Copywriter")
+        for title in keep:
+            self.assertTrue(ATS._title_matches(title, filters), title)
+        for title in drop:
+            self.assertFalse(ATS._title_matches(title, filters), title)
+        self.assertTrue(ATS._title_matches("Anything", []))
+
+    def test_greenhouse_rows_are_title_filtered_and_mapped(self):
+        payload = {"jobs": [
+            {"title": "Senior Technical Writer", "company_name": "Reddit",
+             "location": {"name": "Remote - US"},
+             "absolute_url": "https://job-boards.greenhouse.io/reddit/jobs/1",
+             "first_published": "2026-09-01T02:19:34-04:00"},
+            {"title": "Account Executive", "company_name": "Reddit",
+             "absolute_url": "https://job-boards.greenhouse.io/reddit/jobs/2"},
+            {"title": "Senior Software Engineer", "company_name": "Reddit",
+             "absolute_url": "https://job-boards.greenhouse.io/reddit/jobs/3"},
+        ]}
+        with patch.object(ATS, "fetch_json", return_value=payload) as fetched, quiet():
+            rows = list(ATS.collect_ats(self._conf(["greenhouse:reddit"])))
+        self.assertEqual(fetched.call_args[0][0],
+                         "https://boards-api.greenhouse.io/v1/boards/reddit/jobs")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["company"], "Reddit")
+        self.assertEqual(rows[0]["location"], "Remote - US")
+        self.assertEqual(rows[0]["date"], "2026-09-01T02:19:34-04:00")
+        self.assertEqual(rows[0]["source"], "ATS/Greenhouse")
+
+    def test_no_search_terms_means_every_row(self):
+        payload = {"jobs": [
+            {"title": "Anything", "absolute_url": "https://job-boards.greenhouse.io/a/1"},
+            {"title": "Else", "absolute_url": "https://job-boards.greenhouse.io/a/2"},
+        ]}
+        with patch.object(ATS, "fetch_json", return_value=payload), quiet():
+            rows = list(ATS.collect_ats(self._conf(["greenhouse:a"], queries=())))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["company"], "A")  # slug fallback
+
+    def test_ashby_uses_plain_description_and_skips_unlisted(self):
+        payload = {"jobs": [
+            {"title": "Technical Writer", "location": "San Francisco", "isRemote": True,
+             "isListed": True, "jobUrl": "https://jobs.ashbyhq.com/notion/1",
+             "descriptionPlain": "Write docs", "publishedAt": "2026-08-24T14:44:49Z"},
+            {"title": "Technical Writer II", "isListed": False,
+             "jobUrl": "https://jobs.ashbyhq.com/notion/2"},
+        ]}
+        with patch.object(ATS, "fetch_json", return_value=payload), quiet():
+            rows = list(ATS.collect_ats(self._conf(["https://jobs.ashbyhq.com/notion/x"])))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["company"], "Notion")
+        self.assertEqual(rows[0]["location"], "San Francisco — Remote")
+        self.assertEqual(rows[0]["description"], "Write docs")
+
+    def test_lever_maps_categories_and_millisecond_dates(self):
+        payload = [
+            {"text": "API Documentation Lead", "categories": {"location": "Bilbao"},
+             "workplaceType": "remote", "createdAt": 1787332176476,
+             "hostedUrl": "https://jobs.lever.co/terrahq/1", "descriptionPlain": "d"},
+            {"text": "Backend Developer", "hostedUrl": "https://jobs.lever.co/terrahq/2"},
+        ]
+        with patch.object(ATS, "fetch_json", return_value=payload), quiet():
+            rows = list(ATS.collect_ats(self._conf(["lever:terrahq"])))
+        self.assertEqual([r["title"] for r in rows], ["API Documentation Lead"])
+        self.assertEqual(rows[0]["location"], "Bilbao — Remote")
+        self.assertEqual(rows[0]["date"], "2026-08-21")
+        self.assertEqual(rows[0]["company"], "Terrahq")
+        self.assertEqual(ATS._iso_from_millis("junk"), "")
+        self.assertEqual(ATS._iso_from_millis(-5), "")
+
+    def test_one_bad_board_does_not_stop_the_others(self):
+        good = {"jobs": [{"title": "Technical Writer",
+                          "absolute_url": "https://job-boards.greenhouse.io/b/1"}]}
+        with patch.object(ATS, "fetch_json", side_effect=[{"oops": 1}, good]), quiet() as out:
+            rows = list(ATS.collect_ats(self._conf(["greenhouse:a", "greenhouse:b"])))
+        self.assertEqual([r["url"] for r in rows], ["https://job-boards.greenhouse.io/b/1"])
+        self.assertIn("greenhouse:a failed", out.getvalue())
+
+    def test_unsupported_entries_warn_and_duplicates_collapse(self):
+        conf = self._conf(["https://example.com/jobs", "lever:x", "https://jobs.lever.co/x/1"])
+        with patch.object(ATS, "fetch_json", return_value=[]) as fetched, quiet() as out:
+            list(ATS.collect_ats(conf))
+        self.assertEqual(fetched.call_count, 1)
+        self.assertIn("not a Greenhouse/Ashby/Lever board", out.getvalue())
+
+    def test_slug_is_quoted_into_one_path_segment(self):
+        with patch.object(ATS, "fetch_json", return_value=[]) as fetched, quiet():
+            list(ATS.collect_ats(self._conf(["lever:a.b-c_d"])))
+        self.assertEqual(fetched.call_args[0][0],
+                         "https://api.lever.co/v0/postings/a.b-c_d?mode=json")
+
+    def test_config_loads_watch_companies(self):
+        self.assertEqual(C._str_list(["lever:x", " ", None]), ["lever:x"])
+        conf = C.Config(model="m", ollama_base="http://o", search=C.Search(),
+                        cv_path=None, dashboard_port=1, extra_rss=[],
+                        extra_jobspy_locations=[], profile_text="p")
+        self.assertEqual(conf.watch_companies, [])
 
 
 class TestUserRss(unittest.TestCase):

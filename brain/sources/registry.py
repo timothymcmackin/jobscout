@@ -9,6 +9,7 @@ dynamic module discovery).
 from __future__ import annotations
 
 from .arbeitnow import collect_arbeitnow
+from .ats import collect_ats
 from .base import SourceSpec
 from .himalayas import collect_himalayas
 from .hn_jobs import collect_hn_jobs
@@ -46,6 +47,9 @@ SOURCES = (
     # empty list is skipped rather than reported as a degraded source.
     SourceSpec("rss", "User RSS feeds", collect_rss,
                active=lambda conf: bool(conf.extra_rss)),
+    # Company boards the user chose to watch (Greenhouse/Ashby/Lever).
+    SourceSpec("ats", "Company ATS watchlist", collect_ats,
+               active=lambda conf: bool(getattr(conf, "watch_companies", None))),
 )
 
 SOURCE_BY_KEY = {source.key: source for source in SOURCES}

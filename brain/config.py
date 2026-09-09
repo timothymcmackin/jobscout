@@ -68,6 +68,9 @@ class Config:
     extra_jobspy_locations: list[str]
     profile_text: str
     ntfy: Ntfy | None = None
+    # Company ATS boards to poll directly (Greenhouse/Ashby/Lever URLs or
+    # "<ats>:<slug>" entries) — see sources/ats.py.
+    watch_companies: list[str] = field(default_factory=list)
     # Per-source overrides from the optional `sources` block. Only keys the user
     # explicitly set appear here; everything else takes the registry default
     # (ON for every board except those marked default_on=False).
@@ -194,4 +197,5 @@ def load() -> Config:
         profile_text=profile_text,
         ntfy=parse_ntfy(raw.get("ntfy")),
         sources=_source_toggles(raw.get("sources")),
+        watch_companies=_str_list(raw.get("watch_companies")),
     )
