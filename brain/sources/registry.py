@@ -11,6 +11,7 @@ from __future__ import annotations
 from .arbeitnow import collect_arbeitnow
 from .ats import collect_ats
 from .base import SourceSpec
+from .email_alerts import collect_email_alerts
 from .himalayas import collect_himalayas
 from .hn_jobs import collect_hn_jobs
 from .jobicy import collect_jobicy
@@ -54,6 +55,9 @@ SOURCES = (
     # Company boards the user chose to watch (Greenhouse/Ashby/Lever).
     SourceSpec("ats", "Company ATS watchlist", collect_ats,
                active=lambda conf: bool(getattr(conf, "watch_companies", None))),
+    # Job-alert emails (IMAP): every posting linked from a recent alert.
+    SourceSpec("email", "Job-alert emails", collect_email_alerts,
+               active=lambda conf: getattr(conf, "email_alerts", None) is not None),
 )
 
 SOURCE_BY_KEY = {source.key: source for source in SOURCES}

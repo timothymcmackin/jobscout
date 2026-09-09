@@ -610,11 +610,18 @@ class TestJobLinks(unittest.TestCase):
                "https://jobs.ashbyhq.com/notion/abc",
                "https://ghc.wd1.myworkdayjobs.com/en-US/x/job/Writer_R1",
                "https://www.linkedin.com/jobs/view/4461192507",
+               "https://www.linkedin.com/comm/jobs/view/4461192507?trk=eml",
+               "https://www.indeed.com/viewjob?jk=abc",
+               "https://www.indeed.com/rc/clk/dl?jk=abc",
+               "https://himalayas.app/companies/acme/jobs/writer-1",
                "https://careers.airbnb.com/positions/8171646",
                "https://example.com/careers/technical-writer",
                "https://acme.com/jobs/123")
         no = ("https://job-boards.greenhouse.io/",          # a board root, not a posting
               "https://www.linkedin.com/login",
+              "https://www.linkedin.com/comm/feed/",          # a board's non-posting page
+              "https://www.linkedin.com/jobs/search?keywords=x",
+              "https://www.indeed.com/",
               "https://substackcdn.com/image/x.png",
               "https://example.com/blog/how-to-write",
               "mailto:jobs@example.com", "ftp://x/jobs/1", "", "https://")

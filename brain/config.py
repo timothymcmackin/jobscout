@@ -58,6 +58,51 @@ class Ntfy:
 
 
 @dataclass
+class EmailAlerts:
+    """Resolved job-alert mailbox settings (see sources/email_alerts.py).
+    Only constructed when the block is present and names a host and user."""
+    host: str
+    user: str
+    password: str = ""
+    password_keychain: str = ""
+    port: int = 993
+    folder: str = "INBOX"
+    days: int = 3
+    senders: list[str] = field(default_factory=list)
+
+
+def parse_email_alerts(raw) -> EmailAlerts | None:
+    """Validate the optional `email_alerts` block. Fails closed (None = source
+    off) on a missing block, `enabled: false`, or a missing host/user; the
+    password may come from the block or the Keychain at run time."""
+    if not isinstance(raw, dict) or not bool(raw.get("enabled", True)):
+        return None
+    host = str(raw.get("host") or "").strip()
+    user = str(raw.get("user") or "").strip()
+    if not host or not user or "/" in host or " " in host:
+        return None
+    try:
+        port = int(raw.get("port") or 993)
+    except (TypeError, ValueError):
+        port = 993
+    if not 1 <= port <= 65_535:
+        port = 993
+    try:
+        days = max(1, min(int(raw.get("days") or 3), 30))
+    except (TypeError, ValueError):
+        days = 3
+    return EmailAlerts(
+        host=host, user=user,
+        password=str(raw.get("password") or ""),
+        password_keychain=str(raw.get("password_keychain") or "").strip(),
+        port=port,
+        folder=str(raw.get("folder") or "INBOX").strip() or "INBOX",
+        days=days,
+        senders=_str_list(raw.get("senders")),
+    )
+
+
+@dataclass
 class Config:
     model: str
     ollama_base: str
@@ -78,6 +123,8 @@ class Config:
     # Ollama embedding model for the semantic prefilter rerank ("" = keyword
     # ranking only). Missing/unpulled model fails soft to keywords.
     embed_model: str = ""
+    # Job-alert mailbox to scan (IMAP) — see sources/email_alerts.py.
+    email_alerts: EmailAlerts | None = None
     # Per-source overrides from the optional `sources` block. Only keys the user
     # explicitly set appear here; everything else takes the registry default
     # (ON for every board except those marked default_on=False).
@@ -207,4 +254,5 @@ def load() -> Config:
         watch_companies=_str_list(raw.get("watch_companies")),
         newsletter_feeds=_str_list(raw.get("newsletter_feeds")),
         embed_model=str(raw.get("embed_model") or "").strip(),
+        email_alerts=parse_email_alerts(raw.get("email_alerts")),
     )

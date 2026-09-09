@@ -23,16 +23,20 @@ from bs4 import BeautifulSoup
 MAX_LINKS_PER_DOCUMENT = 300
 MAX_ANCHOR_CHARS = 300
 
-# Hosts that only ever serve postings. Exact host, or a suffix after a dot.
-JOB_HOSTS = frozenset({
-    # applicant-tracking systems
+# Applicant-tracking hosts: they serve nothing but postings, so any path on
+# them is one. Exact host, or a suffix after a dot.
+ATS_HOSTS = frozenset({
     "greenhouse.io", "ashbyhq.com", "lever.co", "myworkdayjobs.com", "icims.com",
     "smartrecruiters.com", "bamboohr.com", "workable.com", "jobvite.com",
     "applytojob.com", "recruitee.com", "breezy.hr", "gem.com", "rippling.com",
     "successfactors.com", "taleo.net", "ultipro.com", "paylocity.com",
     "dover.com", "pinpointhq.com", "teamtailor.com", "personio.com",
     "workday.com", "oraclecloud.com", "eightfold.ai", "avature.net",
-    # boards and aggregators
+})
+# Boards and aggregators: they also serve feeds, profiles, settings and
+# "see all jobs" pages (alert emails are full of those), so on these hosts
+# the PATH must look like one posting.
+BOARD_HOSTS = frozenset({
     "linkedin.com", "indeed.com", "glassdoor.com", "ziprecruiter.com",
     "welcometothejungle.com", "otta.com", "wellfound.com", "builtin.com",
     "dice.com", "remotive.com", "weworkremotely.com", "himalayas.app",
@@ -40,9 +44,16 @@ JOB_HOSTS = frozenset({
     "remote.co", "flexjobs.com", "writethedocs.org", "ycombinator.com",
     "simplyhired.com", "monster.com", "careerbuilder.com",
 })
+JOB_HOSTS = ATS_HOSTS | BOARD_HOSTS
 # On any other host, these path markers or a jobs/careers subdomain count.
 _JOB_PATH = re.compile(r"/(jobs?|careers?|positions?|openings?|vacanc(?:y|ies)|"
                        r"job-openings|opportunities)(/|$)", re.IGNORECASE)
+# A board URL that names ONE posting: /jobs/view/123, /viewjob?jk=, Indeed's
+# click-through, or an id after /jobs/ or /job/ — not a bare /jobs/ listing.
+_BOARD_POSTING = re.compile(r"/(jobs?/view/|viewjob|rc/clk|pagead/clk|remote-jobs/|"
+                            r"jobs?/[^/]+|listings?/[^/]+|companies/[^/]+/jobs/[^/]+)",
+                            re.IGNORECASE)
+_BOARD_LISTING = re.compile(r"/jobs?/(search|collections|recent|alerts?)(/|$|\?)", re.IGNORECASE)
 _JOB_SUBDOMAIN = re.compile(r"^(jobs|careers|apply|recruiting|talent)\.", re.IGNORECASE)
 # Boards' own non-posting pages we must not treat as a job.
 _NOT_A_POSTING = re.compile(r"/(login|signin|signup|register|unsubscribe|settings|"
@@ -79,9 +90,11 @@ def is_job_link(url: str) -> bool:
     path = parsed.path or "/"
     if _NOT_A_POSTING.search(path):
         return False
-    if _host_in(host, JOB_HOSTS):
-        # A board's root/listing page is not a posting: require some path.
+    if _host_in(host, ATS_HOSTS):
+        # A board's root page is not a posting: require some path.
         return path.strip("/") != ""
+    if _host_in(host, BOARD_HOSTS):
+        return bool(_BOARD_POSTING.search(path)) and not _BOARD_LISTING.search(path)
     return bool(_JOB_PATH.search(path) or _JOB_SUBDOMAIN.match(host))
 
 
