@@ -20,11 +20,20 @@ from .rss import collect_rss
 from .working_nomads import collect_working_nomads
 from .wwr import collect_wwr
 
+_JOBSPY_LABEL = "JobSpy (Indeed, LinkedIn, Glassdoor, ZipRecruiter, Google)"
+
 SOURCES = (
-    # Indeed and LinkedIn share one collector (the central loop runs it once)
+    # The JobSpy boards share one collector (the central loop runs it once)
     # but keep independent toggle keys.
-    SourceSpec("indeed", "JobSpy (Indeed + LinkedIn)", collect_jobspy),
-    SourceSpec("linkedin", "JobSpy (Indeed + LinkedIn)", collect_jobspy),
+    SourceSpec("indeed", _JOBSPY_LABEL, collect_jobspy),
+    SourceSpec("linkedin", _JOBSPY_LABEL, collect_jobspy),
+    # Off by default (opt in with `"sources": {"glassdoor": true}`): measured
+    # from a home network, Glassdoor and ZipRecruiter answer 403 to JobSpy's
+    # scraper and Google Jobs returns zero rows. Left registered so a user on
+    # a network/version where they work can enable them without a code change.
+    SourceSpec("glassdoor", _JOBSPY_LABEL, collect_jobspy, default_on=False),
+    SourceSpec("zip_recruiter", _JOBSPY_LABEL, collect_jobspy, default_on=False),
+    SourceSpec("google", _JOBSPY_LABEL, collect_jobspy, default_on=False),
     SourceSpec("remoteok", "RemoteOK", collect_remoteok),
     SourceSpec("arbeitnow", "Arbeitnow", collect_arbeitnow),
     SourceSpec("remotive", "Remotive", collect_remotive),
@@ -44,3 +53,4 @@ if len(SOURCE_BY_KEY) != len(SOURCES):
     raise RuntimeError("Source registry contains duplicate keys.")
 
 SOURCE_KEYS = frozenset(SOURCE_BY_KEY)
+DEFAULT_ON = {source.key: source.default_on for source in SOURCES}

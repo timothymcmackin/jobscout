@@ -340,7 +340,48 @@ class TestJobSpyAdapter(unittest.TestCase):
 
     def test_unsupported_site_yields_nothing(self):
         with quiet():
-            self.assertEqual(list(JOBSPY.scrape_jobspy("eng", "glassdoor", "", "", False)), [])
+            self.assertEqual(list(JOBSPY.scrape_jobspy("eng", "naukri", "", "", False)), [])
+
+    def test_all_five_boards_are_registered_and_called_in_order(self):
+        for key in ("indeed", "linkedin", "glassdoor", "zip_recruiter", "google"):
+            self.assertIn(key, SOURCE_BY_KEY)
+        captured = []
+        conf = _conf(
+            search=types.SimpleNamespace(remote_preference="remote-only",
+                                         queries=["eng"], country="united states", city=""),
+            extra_jobspy_locations=[],
+        )
+        with patch.object(JOBSPY, "scrape_jobspy",
+                          lambda q, site, *a, **k: captured.append(site) or []), \
+                patch.object(JOBSPY.time, "sleep", lambda *_: None), quiet():
+            list(JOBSPY.collect_jobspy(conf))
+        self.assertEqual(captured, list(JOBSPY.JOBSPY_SITES))
+
+    def test_per_site_kwargs(self):
+        # Google needs a single natural-language query; Glassdoor needs the
+        # country like Indeed; LinkedIn/ZipRecruiter get neither.
+        seen = {}
+
+        def fake_scrape(**kwargs):
+            seen[kwargs["site_name"][0]] = kwargs
+            import pandas as pd
+            return pd.DataFrame()
+
+        import jobspy
+        with patch.object(jobspy, "scrape_jobs", fake_scrape), quiet():
+            for site in JOBSPY.JOBSPY_SITES:
+                list(JOBSPY.scrape_jobspy("technical writer", site,
+                                          "united states", "", True))
+        self.assertEqual(seen["google"]["google_search_term"],
+                         "technical writer jobs remote in united states")
+        self.assertEqual(seen["glassdoor"]["country_indeed"], "united states")
+        self.assertEqual(seen["indeed"]["country_indeed"], "united states")
+        self.assertNotIn("country_indeed", seen["linkedin"])
+        self.assertNotIn("country_indeed", seen["zip_recruiter"])
+        self.assertNotIn("google_search_term", seen["indeed"])
+
+    def test_google_query_without_location(self):
+        self.assertEqual(JOBSPY.google_query(" api docs ", "", False), "api docs jobs")
 
     def test_both_sites_off_never_touches_jobspy(self):
         conf = _conf(source_on=lambda _name: False)
@@ -815,7 +856,19 @@ class TestConfigSources(unittest.TestCase):
                         cv_path=None, dashboard_port=1, extra_rss=[],
                         extra_jobspy_locations=[], profile_text="p")
         for key in SOURCE_KEYS:
-            self.assertTrue(conf.source_on(key))
+            self.assertEqual(conf.source_on(key), SOURCE_BY_KEY[key].default_on)
+        # The default-off boards are exactly the three JobSpy boards measured
+        # as blocked/broken; everything else is on.
+        off = {key for key in SOURCE_KEYS if not conf.source_on(key)}
+        self.assertEqual(off, {"glassdoor", "zip_recruiter", "google"})
+
+    def test_default_off_board_can_be_opted_in(self):
+        conf = C.Config(model="m", ollama_base="http://o", search=C.Search(),
+                        cv_path=None, dashboard_port=1, extra_rss=[],
+                        extra_jobspy_locations=[], profile_text="p",
+                        sources={"glassdoor": True})
+        self.assertTrue(conf.source_on("glassdoor"))
+        self.assertFalse(conf.source_on("google"))
 
     def test_overrides_are_respected_and_partial(self):
         toggles = C._source_toggles({"remoteok": False, "wwr": True})

@@ -68,8 +68,9 @@ class Config:
     extra_jobspy_locations: list[str]
     profile_text: str
     ntfy: Ntfy | None = None
-    # Per-source overrides from the optional `sources` block. Sources default ON:
-    # only keys the user explicitly set appear here.
+    # Per-source overrides from the optional `sources` block. Only keys the user
+    # explicitly set appear here; everything else takes the registry default
+    # (ON for every board except those marked default_on=False).
     sources: dict[str, bool] = field(default_factory=dict)
 
     @property
@@ -77,7 +78,11 @@ class Config:
         return f"http://127.0.0.1:{self.dashboard_port}"
 
     def source_on(self, name: str) -> bool:
-        return self.sources.get(name, True)
+        if name in self.sources:
+            return self.sources[name]
+        # Lazy for the same circular-import reason as _source_toggles.
+        from sources.registry import DEFAULT_ON
+        return DEFAULT_ON.get(name, True)
 
 
 def _str_list(raw) -> list[str]:

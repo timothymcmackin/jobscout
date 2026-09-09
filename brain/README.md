@@ -62,7 +62,8 @@ onboarding first so `config.json` + `profile.md` exist.
 
 ## Sources (`brain/sources/`)
 
-`registry.py` is the only code-level list of boards: JobSpy (Indeed + LinkedIn),
+`registry.py` is the only code-level list of boards: JobSpy (Indeed, LinkedIn,
+Glassdoor, ZipRecruiter, Google Jobs),
 RemoteOK, Arbeitnow, Remotive, Jobicy, Himalayas, Working Nomads, We Work
 Remotely RSS, Hacker News Jobs, and the user's own RSS feeds (`extra_rss`).
 Every board defaults ON; the optional `sources` block in `config.json` carries

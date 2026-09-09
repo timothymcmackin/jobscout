@@ -37,12 +37,18 @@ class SourceSpec:
     e.g. the user-RSS source only runs when feeds are configured. Different from
     the on/off toggle: an inactive source is "not set up", not "broken", so it
     is skipped without being health-checked.
+
+    `default_on` is the toggle's value when config.json's `sources` block does
+    not mention the key. False marks a board that is registered but known to be
+    unreliable from a typical home network (bot-blocked, or a scraper the
+    upstream library has not kept working) — the user can still opt in.
     """
 
     key: str
     label: str
     collect: Collector
     active: Callable[[Any], bool] | None = None
+    default_on: bool = True
 
 
 def search_terms(conf) -> list[str]:

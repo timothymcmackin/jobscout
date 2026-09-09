@@ -1,9 +1,17 @@
-"""Indeed and LinkedIn adapters backed by python-jobspy.
+"""Indeed, LinkedIn, Glassdoor, ZipRecruiter and Google Jobs adapters backed by
+python-jobspy.
 
-One adapter serves two registry keys ("indeed", "linkedin") so each board can be
-toggled independently while keeping the query-major call order. Every JobSpy call
-is individually wrapped: one bad query/site/location logs a warning and is
+One adapter serves five registry keys so each board can be toggled
+independently while keeping the query-major call order. Every JobSpy call is
+individually wrapped: one bad query/site/location logs a warning and is
 skipped — a run never crashes on a board.
+
+Board quirks the call shape works around:
+  * Google Jobs ignores `search_term`/`location` and needs one natural-language
+    `google_search_term` ("technical writer jobs remote in united states").
+  * Glassdoor reuses Indeed's `country_indeed` to pick its national site.
+  * ZipRecruiter covers the US and Canada only; elsewhere it yields nothing
+    (logged, not fatal).
 """
 
 from __future__ import annotations
@@ -12,7 +20,11 @@ import sys
 import time
 from collections.abc import Iterator
 
-JOBSPY_SITES = ("indeed", "linkedin")
+JOBSPY_SITES = ("indeed", "linkedin", "glassdoor", "zip_recruiter", "google")
+JOBSPY_LABELS = {
+    "indeed": "Indeed", "linkedin": "LinkedIn", "glassdoor": "Glassdoor",
+    "zip_recruiter": "ZipRecruiter", "google": "Google Jobs",
+}
 RESULTS_WANTED = 15
 HOURS_OLD = 168                  # one week
 JOBSPY_PAUSE = 2                 # politeness between JobSpy calls
@@ -62,9 +74,12 @@ def scrape_jobspy(search_term: str, site: str, country: str, city: str,
             kwargs["is_remote"] = True
         if location:
             kwargs["location"] = location
-        # Indeed needs a country to pick its national domain; LinkedIn ignores it.
-        if site == "indeed" and country:
+        # Indeed and Glassdoor need a country to pick their national site;
+        # LinkedIn and ZipRecruiter ignore it.
+        if site in ("indeed", "glassdoor") and country:
             kwargs["country_indeed"] = country
+        if site == "google":
+            kwargs["google_search_term"] = google_query(search_term, location, is_remote)
         df = scrape_jobs(**kwargs)
         for _, r in df.iterrows():
             loc = str(r.get("location", "") or "").strip()
@@ -79,6 +94,18 @@ def scrape_jobspy(search_term: str, site: str, country: str, city: str,
             }
     except Exception as e:  # noqa: BLE001 — any source failure is non-fatal
         _warn(f"JobSpy [{site}] failed for {search_term!r} ({tag!r}): {e!r}")
+
+
+def google_query(search_term: str, location: str, is_remote: bool) -> str:
+    """The one natural-language string Google Jobs searches on. JobSpy passes it
+    through verbatim, so it has to carry the role, the place and the remote
+    intent itself — the structured kwargs are ignored for this site."""
+    parts = [search_term.strip(), "jobs"]
+    if is_remote:
+        parts.append("remote")
+    if location:
+        parts.append(f"in {location}")
+    return " ".join(p for p in parts if p)
 
 
 def expand_locations(locations: list[str]) -> list[str]:
