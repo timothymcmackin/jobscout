@@ -2,6 +2,59 @@
 
 All notable changes to JobScout are documented here.
 
+## v1.7 - 2026-09-10
+
+### Added
+
+- **Search-term queries for Jobicy and Working Nomads.** On top of their
+  unfiltered newest page, each now runs one targeted query per configured
+  search term (Jobicy `tag=`, Working Nomads an exact `title:"…"` phrase) and
+  de-duplicates across passes, so a niche role that never reaches the newest
+  page still surfaces. Remotive and RemoteOK were measured to ignore or mangle
+  a search parameter and are unchanged.
+- **Glassdoor, ZipRecruiter and Google Jobs** as JobSpy boards, each with its
+  own `sources` toggle. They ship **off**: measured from a home network,
+  Glassdoor and ZipRecruiter answer 403 and Google Jobs returns nothing. Opt
+  in with `"sources": {"glassdoor": true}`.
+- **`watch_companies`** — poll a company's own Greenhouse / Ashby / Lever board
+  directly (public JSON, no key), as a pasted posting URL or `"<ats>:<slug>"`.
+  Rows are title-filtered against your search terms.
+- **`newsletter_feeds`** — treat a roundup newsletter's entries as link lists,
+  yielding one candidate per job linked from each recent post instead of
+  scoring the newsletter itself.
+- **`email_alerts`** — scan an IMAP mailbox of saved-search alert emails
+  (LinkedIn, Indeed, Welcome to the Jungle, company sites) and turn every
+  linked posting into a candidate, so login-gated and bot-blocked boards are
+  covered without scraping. TLS + read-only; the password can come from the
+  macOS Keychain via `password_keychain`.
+- **Semantic rerank of candidates** — set `"embed_model"` (e.g.
+  `nomic-embed-text`) and the prefilter also scores each posting by embedding
+  similarity to your search intent, rescuing meaning-matches like
+  "Documentation Engineer" that echo no keyword. Any embedding failure falls
+  back to keyword ranking.
+- **Two-stage judging** — set `"triage_model"` to a small, fast Ollama model
+  that screens candidates first; only its confident rejection is final,
+  everything else still reaches your main model.
+- **Headless run mode** (`./2-search-jobs.command --headless`) and a launchd
+  scheduler (`4-schedule.command`) that runs it every N hours
+  (`"schedule_hours"`), logging to `logs/schedule.log`.
+- **Detailed notifications, where private.** `"desktop_notifications": true`
+  shows matched roles/companies in macOS Notification Center; the `ntfy`
+  block's `"include_details": true` puts them in the phone ping, but only with
+  an access `"token"` or a non-`ntfy.sh` server. Public topics keep the generic
+  body.
+
+### Changed
+
+- **The JobSpy lookback window sizes itself.** The first run still asks for a
+  week; later runs ask only for the gap since the last successful scrape plus a
+  6-hour overlap, clamped to 24–168 hours, so a frequent schedule stops
+  re-collecting the same week and the candidate cap stops binding on stale
+  rows. Override for one run with `--hours N`.
+- **Boards and posting-page fetches now run concurrently** (bounded thread
+  pools). Rows and per-source health are still folded in registry order, so
+  output is deterministic; per-board failure isolation is unchanged.
+
 ## v1.6 - 2026-07-22
 
 ### Added

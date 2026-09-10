@@ -40,7 +40,8 @@ onboarding first so `config.json` + `profile.md` exist.
    GPU is wasted re-judging.
 5. **`heuristic.py`** — a cheap keyword pre-filter (derived from your search
    terms, nothing personal) ranks candidates and keeps the top N. This only
-   bounds volume; the LLM is the real gate.
+   bounds volume; the LLM is the real gate. With `embed_model` set, `embed.py`
+   adds a semantic-similarity component (fail-soft to keywords).
 6. **`fetch.py`** — SSRF-safe full-text fetch: every hostile URL is resolved
    once under a deadline, every address must be globally routable, and the
    connection is **pinned** to a validated IP (HTTPS still verifies the original
@@ -48,12 +49,16 @@ onboarding first so `config.json` + `profile.md` exist.
    re-validate; one deadline covers DNS + connect + redirects + body; hard byte
    caps; HTML-only text extraction with a disk cache. The single choke point for
    every hostile URL.
+6b. **Concurrency** — `sources.collect` drains enabled boards in a bounded
+   thread pool and the fetch stage maps pages across another; rows and health
+   fold back in registry order, so output stays deterministic.
 7. **`judge.py`** — the local model judges each posting against `profile.md`, a
    strict JSON output contract, + an injected "USER-REJECTED PATTERNS" block.
    Output is validated field-by-field and **fails closed** — malformed output is
    skipped, never published as a fabricated verdict. A `warmup()` probe runs
    after the scrape so a stopped Ollama surfaces before the judging pass, not
-   per-job.
+   per-job. With `triage_model` set, a small model screens first and only its
+   confident `no` is final.
 8. **`state.py`** — records every judged URL (atomic write) so re-runs are
    idempotent.
 9. **Publish** — survivors (`match`/`maybe`) → `/api/ingest` as "Potential",
@@ -63,11 +68,16 @@ onboarding first so `config.json` + `profile.md` exist.
 ## Sources (`brain/sources/`)
 
 `registry.py` is the only code-level list of boards: JobSpy (Indeed, LinkedIn,
-Glassdoor, ZipRecruiter, Google Jobs),
-RemoteOK, Arbeitnow, Remotive, Jobicy, Himalayas, Working Nomads, We Work
-Remotely RSS, Hacker News Jobs, and the user's own RSS feeds (`extra_rss`).
-Every board defaults ON; the optional `sources` block in `config.json` carries
-explicit off-switches and rejects unknown keys loudly.
+Glassdoor, ZipRecruiter, Google Jobs), RemoteOK, Arbeitnow, Remotive, Jobicy,
+Himalayas, Working Nomads, We Work Remotely RSS, Hacker News Jobs, the user's
+own RSS feeds (`extra_rss`), a company ATS watchlist (`watch_companies` —
+Greenhouse/Ashby/Lever), roundup newsletters (`newsletter_feeds`), and IMAP
+job-alert emails (`email_alerts`). Every board defaults ON except Glassdoor,
+ZipRecruiter and Google Jobs (`SourceSpec.default_on=False` — bot-blocked from
+a typical network); the config-driven sources are inactive until configured.
+The optional `sources` block in `config.json` overrides toggles and rejects
+unknown keys loudly. `joblinks.py` holds the shared "is this a job link / what
+does it say" rules used by the newsletter and email sources.
 
 To add a board: one adapter module under `sources/` yielding the common job
 shape (`{source, title, company, location, url, description, date}`), one

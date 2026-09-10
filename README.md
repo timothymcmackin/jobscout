@@ -1,6 +1,6 @@
 # JobScout
 
-**Current version:** v1.6 · See [CHANGELOG.md](CHANGELOG.md) for what changed.
+**Current version:** v1.7 · See [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 > A local-first job-search tool for macOS. A script finds jobs that
 > fit your preferences, then a local LLM *judges* job
@@ -14,11 +14,13 @@
 
 JobScout has three local parts:
 
-1. **The brain** — scrapes ten job boards (Indeed + LinkedIn via JobSpy, plus
-   eight remote-job boards over their public APIs/feeds — see "Job boards"
-   below), fetches each posting's full text, and has a local Ollama model judge
-   it against your profile (a verdict + a 0–100 score). Good matches are
-   published to your dashboard with a "posted N days ago" freshness note.
+1. **The brain** — scrapes a dozen job boards (Indeed + LinkedIn via JobSpy,
+   plus remote-job boards over their public APIs/feeds — see "Job boards"
+   below), and optionally your watched company boards, job newsletters, and
+   IMAP job-alert emails. It fetches each posting's full text and has a local
+   Ollama model judge it against your profile (a verdict + a 0–100 score).
+   Good matches are published to your dashboard with a "posted N days ago"
+   freshness note. Runs can be scheduled to happen automatically.
 2. **The dashboard** — a local web app to review found jobs and track every
    application through its status lifecycle (Potential → Applied → Interviewing →
    Offer → … ). Rejecting a job with a note teaches the brain to down-rank
@@ -146,18 +148,59 @@ several-minute wait — double-click **`3-open-dashboard.command`** (or run
 need Ollama running.
 
 Search options are forwarded to the brain, for example `./2-search-jobs.command --dry-run`
-(judge without publishing) or `./2-search-jobs.command --top 10` (cap how many postings
-are judged).
+(judge without publishing), `./2-search-jobs.command --top 10` (cap how many postings
+are judged), or `./2-search-jobs.command --hours 72` (ask the boards for the last
+72 hours instead of the automatic window).
 
 By default, one run judges up to 30 new candidates. Jobs already sitting in
 Review stay there until you either keep them or reject them, so seeing the same
 Review queue again is normal if you have not triaged it yet.
+
+**The lookback window shrinks itself.** The first run asks the scrape-based
+boards for a week of postings; after that, each run asks only for the time
+since the last successful scrape plus a few hours' overlap (24 hours minimum,
+one week maximum). A run every few hours then collects only what is genuinely
+new, so the candidate cap stops filling with the same week's postings.
+
+**Candidates are ranked before they are judged.** A keyword pre-filter keeps
+the top N; set `"embed_model"` in `config.json` (for example `nomic-embed-text`,
+pulled with `ollama pull nomic-embed-text`) to add a semantic rerank, so a role
+like *Documentation Engineer* that never literally says "technical writer" can
+still make the cut. Any embedding failure falls back to keywords.
+
+**Optional two-stage judging.** Set `"triage_model"` to a small, fast Ollama
+model and it screens every candidate first; only a confident rejection is
+final, everything else still goes to your main model. On a slow machine this
+cuts most of the judging time.
+
+**Boards and page fetches run concurrently**, so a run takes about as long as
+its slowest board rather than the sum of all of them.
 
 > **Your results are never lost.** Each run writes its judged matches to a local
 > outbox *before* sending them to the dashboard. If the dashboard is unreachable,
 > the matches are kept and published automatically on the next run — so a hiccup
 > never wastes a run. To push held results immediately without re-searching:
 > `.venv/bin/python brain/run.py --publish-only`.
+
+### Run it on a schedule
+
+To search automatically instead of double-clicking, double-click
+**`4-schedule.command`**. It installs a macOS launchd agent that runs the
+search **headless** every few hours (no browser; the dashboard and Ollama are
+started only for the run and stopped afterwards). Turn on notifications first
+so you hear about matches.
+
+```bash
+./4-schedule.command             # install (every 3 hours by default)
+./4-schedule.command --status    # installed? when did it last run?
+./4-schedule.command --run-now   # trigger one run immediately
+./4-schedule.command --uninstall # remove it
+```
+
+Set `"schedule_hours"` in `config.json` (1–24) and re-run `4-schedule.command`
+to change the interval. Runs log to `logs/schedule.log`. launchd only runs the
+job while you are logged in. You can also run `./2-search-jobs.command --headless`
+straight from `cron` on another OS.
 
 To change your profile or model later, re-run the interview:
 
@@ -216,38 +259,61 @@ After each run you'll get one of three generic messages: *new jobs to review*,
 > when onboarding asks. To change or disable notifications, re-run onboarding with
 > `./2-search-jobs.command --setup`.
 
+**Want the actual job titles in the ping?** Two opt-ins, each only where it is
+safe to name a job:
+
+- **`"desktop_notifications": true`** in `config.json` shows the matched roles
+  and companies in macOS Notification Center after a run. That never leaves
+  your Mac.
+- **`"include_details": true`** in the `ntfy` block puts them in the phone ping
+  — but only when the topic is *not* public: you also set an access **`"token"`**
+  (for an authenticated ntfy server or a reserved topic), or your `"server"` is
+  not `ntfy.sh`. On a plain public topic the generic body is still all you get.
+
 ## Job boards
 
 Out of the box, the brain searches every built-in board — no configuration
 needed:
 
-| Board | Kind | What it covers |
-|---|---|---|
-| Indeed | JobSpy scrape | Your profile's country/city + any extra locations |
-| LinkedIn | JobSpy scrape | Your profile's country/city + any extra locations |
-| RemoteOK | Public API | Global remote, tech-skewed |
-| Arbeitnow | Public API | Europe-focused remote |
-| Remotive | Public API | Large general remote board |
-| Jobicy | Public API | Remote, with salary/geo metadata |
-| Himalayas | Public API | Large remote aggregator |
-| Working Nomads | Public API | Large general remote board |
-| We Work Remotely | RSS feed | Major remote board |
-| Hacker News Jobs | Public API | YC-network "Is Hiring" posts |
+| Board | Kind | Default | What it covers |
+|---|---|---|---|
+| Indeed | JobSpy scrape | on | Your profile's country/city + any extra locations |
+| LinkedIn | JobSpy scrape | on | Your profile's country/city + any extra locations |
+| Glassdoor | JobSpy scrape | **off** | Same, when it works from your network (see below) |
+| ZipRecruiter | JobSpy scrape | **off** | US/Canada only |
+| Google Jobs | JobSpy scrape | **off** | Aggregated postings, one natural-language query |
+| RemoteOK | Public API | on | Global remote, tech-skewed |
+| Arbeitnow | Public API | on | Europe-focused remote |
+| Remotive | Public API | on | Large general remote board |
+| Jobicy | Public API | on | Remote; also queried per search term |
+| Himalayas | Public API | on | Large remote aggregator |
+| Working Nomads | Public API | on | Large general remote board; also queried per search term |
+| We Work Remotely | RSS feed | on | Major remote board |
+| Hacker News Jobs | Public API | on | YC-network "Is Hiring" posts |
 
-Every board is optional. To turn one off, add a `sources` block to `config.json`
-with only the overrides (unlisted boards stay on; use JSON `true`/`false`
-without quotes):
+Every board is optional. To turn one off (or a default-off board on), add a
+`sources` block to `config.json` with only the overrides (unlisted boards keep
+their default; use JSON `true`/`false` without quotes):
 
 ```json
 {
-  "sources": { "remoteok": false, "linkedin": false }
+  "sources": { "remoteok": false, "linkedin": false, "glassdoor": true }
 }
 ```
 
 An unknown key or a quoted `"false"` stops the run with a clear message rather
-than being silently ignored. The API/RSS boards return their newest postings
-regardless of your search terms — the judge is what filters them down to your
-profile, so expect the raw scrape count to look big.
+than being silently ignored.
+
+**Glassdoor, ZipRecruiter and Google Jobs ship off** because, measured from a
+home network, Glassdoor and ZipRecruiter answer `403` to JobSpy's scraper and
+Google Jobs returns nothing. They stay registered so you can opt in if they
+work from your network or a later JobSpy release fixes them.
+
+Most API/RSS boards return their newest postings regardless of your search
+terms — the judge is what filters them down to your profile, so expect the raw
+scrape count to look big. Jobicy and Working Nomads are the exceptions: on top
+of their newest page they now run one targeted query per search term, so a
+niche role that never reaches the newest page still shows up.
 
 **Source health.** A dead board usually doesn't error — it just quietly returns
 nothing (a retired feed URL serves an HTML page with a 200; an API renames a
@@ -293,8 +359,79 @@ crashes a run.
 
 **Out of scope: raw HTML job-board URLs.** Scraping an arbitrary careers page
 needs bespoke, per-site parsing that breaks whenever the site changes. JobScout
-only extends through structured sources (JobSpy locations + RSS/Atom feeds). If a
-board offers an RSS feed, use that.
+only extends through structured sources. If a board offers an RSS feed, use
+that; if it emails alerts, use `email_alerts` below.
+
+## Advanced: company boards, newsletters, and alert emails
+
+Three more `config.json` slots pull in postings that the aggregators miss —
+each is only active when you configure it, and each is skipped with one warning
+if it fails.
+
+### `watch_companies` — poll a company's own board
+
+Greenhouse, Ashby and Lever publish a public, key-less JSON feed per company. A
+posting lands there before any aggregator sees it. List the boards as a pasted
+URL from any posting on that board, or as `"<ats>:<slug>"`:
+
+```json
+{
+  "watch_companies": [
+    "https://job-boards.greenhouse.io/reddit/jobs/8089959",
+    "https://jobs.ashbyhq.com/notion",
+    "lever:terrahq"
+  ]
+}
+```
+
+Each board lists every open role, so rows are filtered by title: a title is
+kept when it contains every meaningful word of at least one of your search
+terms (a one-word term like `documentation` widens the net on purpose).
+
+### `newsletter_feeds` — one row per job linked from a roundup
+
+A roundup newsletter (for example a "documentation jobs this week" Substack) is
+one feed entry linking dozens of postings. `extra_rss` would score the
+newsletter itself; `newsletter_feeds` instead reads each recent post and yields
+one candidate per job link inside it, with the title and employer pulled from
+the link text.
+
+```json
+{ "newsletter_feeds": ["https://docadam.substack.com/feed"] }
+```
+
+### `email_alerts` — let the boards do the searching
+
+LinkedIn, Indeed, Glassdoor, Welcome to the Jungle and most company sites will
+email a saved search's new postings — including from boards JobScout cannot
+scrape (a login-gated app, a bot-blocked site). Point JobScout at the mailbox
+those alerts land in and every posting linked from a recent alert becomes a
+candidate.
+
+```json
+{
+  "email_alerts": {
+    "host": "imap.mail.yahoo.com",
+    "user": "you@example.com",
+    "password_keychain": "jobscout-imap",
+    "folder": "Job alerts",
+    "days": 3,
+    "senders": ["jobs-noreply@linkedin.com", "indeed.com"]
+  }
+}
+```
+
+Use an **app-specific password** (Gmail, Yahoo and iCloud all require one for
+IMAP). Either put it in `"password"` or, better, store it in the macOS Keychain
+and name the service in `"password_keychain"` so it stays out of the file:
+
+```bash
+security add-generic-password -s jobscout-imap -a you@example.com -w
+```
+
+The connection is TLS with certificate verification, read-only, and bounded by
+a timeout and message caps. A mail rule that files alerts into their own folder
+(`"folder"`) keeps each scan small.
 
 ## Running the tests
 
