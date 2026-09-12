@@ -25,7 +25,7 @@ PENDING_FILE = STATE_DIR / "pending.json"
 LAST_RUN_FILE = STATE_DIR / "last_run.json"
 
 
-def _job_id(job: dict) -> str:
+def job_id(job: dict) -> str:
     url = (job.get("url") or "").strip().rstrip("/")
     if url:
         return url
@@ -41,6 +41,12 @@ def _job_id(job: dict) -> str:
     return "hash:" + hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
 
+# Was private until the audit log needed the same identity the ledger uses — a
+# record keyed differently from `scored.json` couldn't explain an "already judged"
+# skip. Alias kept so existing callers/tests keep working.
+_job_id = job_id
+
+
 def load_scored() -> dict[str, dict]:
     """Map of job_id -> {scored_at, verdict, score}. Missing/corrupt -> {}."""
     if not SCORED_FILE.exists():
@@ -53,19 +59,22 @@ def load_scored() -> dict[str, dict]:
 
 
 def already_scored(job: dict, scored: dict[str, dict]) -> bool:
-    return _job_id(job) in scored
+    return job_id(job) in scored
 
 
 def record(job: dict, verdict: str, score: int, scored: dict[str, dict]) -> None:
-    scored[_job_id(job)] = {
+    scored[job_id(job)] = {
         "scored_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "verdict": verdict,
         "score": score,
     }
 
 
-def _atomic_write(path, text: str) -> None:
-    """tmp + fsync + rename, so an interrupted write can't corrupt the target."""
+def atomic_write(path, text: str) -> None:
+    """tmp + fsync + rename, so an interrupted write can't corrupt the target.
+
+    NOTE: this mkdirs STATE_DIR, not `path.parent` — a caller writing into a
+    SUBDIRECTORY of the state dir (brain/audit.py) must create its own."""
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / (path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
@@ -77,8 +86,11 @@ def _atomic_write(path, text: str) -> None:
     tmp.replace(path)
 
 
+_atomic_write = atomic_write   # back-compat alias
+
+
 def save_scored(scored: dict[str, dict]) -> None:
-    _atomic_write(SCORED_FILE, json.dumps(scored, indent=2, sort_keys=True))
+    atomic_write(SCORED_FILE, json.dumps(scored, indent=2, sort_keys=True))
 
 
 # --- last successful scrape -------------------------------------------------
@@ -99,7 +111,7 @@ def load_last_run() -> datetime | None:
 
 def save_last_run(when: datetime | None = None) -> None:
     when = when or datetime.now(timezone.utc)
-    _atomic_write(LAST_RUN_FILE, json.dumps(
+    atomic_write(LAST_RUN_FILE, json.dumps(
         {"scraped_at": when.isoformat(timespec="seconds")}, indent=2))
 
 
@@ -131,7 +143,7 @@ def save_pending(survivors: list[dict], rejects: list[dict]) -> None:
         "survivors": survivors,
         "rejects": rejects,
     }
-    _atomic_write(PENDING_FILE, json.dumps(payload, indent=2, ensure_ascii=False))
+    atomic_write(PENDING_FILE, json.dumps(payload, indent=2, ensure_ascii=False))
 
 
 def clear_pending() -> None:

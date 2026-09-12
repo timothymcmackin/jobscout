@@ -212,17 +212,34 @@ def similar_title(a: str, b: str) -> bool:
     return remaining <= _TITLE_FILLERS
 
 
-def position_blocked(blocked: dict[str, set[str]], company: str, title: str) -> bool:
-    """Does a scraped job's RAW (company, title) hit the dashboard's blocked map?
-    Company must same_company-match a key AND the title must similar_title-match
-    one of that company's titles — both sides normalize_text'd here."""
+def blocking_position(blocked: dict[str, set[str]], company: str,
+                      title: str) -> tuple[str, str] | None:
+    """The dashboard (company, title) entry that suppresses this scraped job, or
+    None. Same rule as position_blocked — the company must same_company-match a
+    key AND the title must similar_title-match one of that company's titles, both
+    sides normalize_text'd here — but it returns WHICH entry matched.
+
+    This is the highest-risk false-positive path in the pipeline: a fuzzy title
+    match can hide a job the user wants, and "it was hidden" is useless without
+    "by this row", so the audit log needs the pair, not a bool. Titles are walked
+    in sorted order so the reported match is stable across runs (a set's
+    iteration order is not). The returned pair is already normalize_text'd —
+    that is what exclusion() stores."""
     c, t = normalize_text(company), normalize_text(title)
     if not c or not t:
-        return False
+        return None
     for known, titles in blocked.items():
-        if same_company(c, known) and any(similar_title(t, kt) for kt in titles):
-            return True
-    return False
+        if same_company(c, known):
+            for kt in sorted(titles):
+                if similar_title(t, kt):
+                    return (known, kt)
+    return None
+
+
+def position_blocked(blocked: dict[str, set[str]], company: str, title: str) -> bool:
+    """Does a scraped job's RAW (company, title) hit the dashboard's blocked map?
+    Thin wrapper over blocking_position — see it for the matching rules."""
+    return blocking_position(blocked, company, title) is not None
 
 
 def user_feedback(note: str) -> str:

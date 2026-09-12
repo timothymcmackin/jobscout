@@ -118,6 +118,16 @@ def parse_email_alerts(raw) -> EmailAlerts | None:
     )
 
 
+def _retain_days(raw) -> int:
+    """Days of audit log to keep: clamped to 1..365, or 0 for "use the default
+    in audit.py". Garbage falls back to 0 rather than failing the run."""
+    try:
+        days = int(raw or 0)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if days <= 0 else min(days, 365)
+
+
 @dataclass
 class Config:
     model: str
@@ -155,6 +165,9 @@ class Config:
     # explicitly set appear here; everything else takes the registry default
     # (ON for every board except those marked default_on=False).
     sources: dict[str, bool] = field(default_factory=dict)
+    # How many days of audit logs to keep in brain/state/audit/ (see audit.py).
+    # 0 = use audit.RETAIN_DAYS, so the default lives in one place.
+    audit_retain_days: int = 0
 
     @property
     def dashboard_base(self) -> str:
@@ -288,4 +301,5 @@ def load() -> Config:
         triage_model=str(raw.get("triage_model") or "").strip(),
         desktop_notifications=raw.get("desktop_notifications") is True,
         email_alerts=parse_email_alerts(raw.get("email_alerts")),
+        audit_retain_days=_retain_days(raw.get("audit_retain_days")),
     )

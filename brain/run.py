@@ -40,6 +40,7 @@ _REPO_ROOT = os.path.dirname(_BRAIN_DIR)
 sys.path.insert(0, _BRAIN_DIR)
 sys.path.insert(0, _REPO_ROOT)   # so `ats` (the optional CV scorer) imports as a package
 
+import audit                  # noqa: E402
 import config as cfg          # noqa: E402
 import dashboard as dash      # noqa: E402
 import embed                  # noqa: E402
@@ -79,6 +80,45 @@ def _posting_text(job: dict, fetched: str | None) -> str:
     boundary."""
     parts = [p for p in (job.get("description"), fetched) if p]
     return "\n\n".join(parts)[:fetch.MAX_PAGE_TEXT_CHARS]
+
+
+def _exclusion_rule(job: dict, excl: "dash.Exclusion",
+                    scored: dict) -> tuple[str, str, dict] | None:
+    """Which exclusion rule drops this job, or None to keep it.
+    Returns (audit disposition, human reason, audit 'exclude' stage detail).
+
+    ORDER IS LOAD-BEARING TWICE OVER: cheapest-and-most-certain first (an exact
+    normalized-link hit, then the local ledger, then the FUZZY position match),
+    and it fixes which single cause the audit log attributes when more than one
+    applies. Don't reorder without updating brain/audit.py's reason strings.
+
+    Rule 2 reads `scored` directly instead of calling state.already_scored only
+    to recover the prior verdict for the log — the predicate is identical."""
+    norm = dash.normalize_url(job.get("url", ""))
+    if norm in excl.links:
+        return (audit.KNOWN_LINK, "this link is already on the dashboard",
+                {"rule": "known-link", "norm_url": norm})
+
+    prev = scored.get(state.job_id(job))
+    if prev is not None:
+        return (audit.ALREADY_JUDGED,
+                f"an earlier run judged it {prev.get('verdict')} "
+                f"{prev.get('score')}/100 on {str(prev.get('scored_at'))[:10]}",
+                {"rule": "already-judged", "scored_at": prev.get("scored_at"),
+                 "prev_verdict": prev.get("verdict"), "prev_score": prev.get("score")})
+
+    hit = dash.blocking_position(excl.blocked_positions,
+                                 job.get("company", ""), job.get("title", ""))
+    if hit is not None:
+        company, title = hit
+        return (audit.BLOCKED_POSITION,
+                f"a dashboard row for {company!r} / {title!r} fuzzily matched this "
+                f"(company, title) — see brain/dashboard.similar_title",
+                {"rule": "blocked-position", "matched_company": company,
+                 "matched_title": title,
+                 "job_company_norm": dash.normalize_text(job.get("company", "")),
+                 "job_title_norm": dash.normalize_text(job.get("title", ""))})
+    return None
 
 
 def _age_suffix(date_str: str | None, today: date | None = None) -> str:
@@ -183,6 +223,17 @@ def _run_pipeline(conf: "cfg.Config", args,
     # Retry anything held from a previous failed publish, before this run's work.
     _publish_durable(conf.dashboard_base, [], [])
 
+    # Records why every posting this run sees is or isn't shown to you. Always on,
+    # written on a dry run too, and incapable of failing the run (see audit.py).
+    audit_rec = audit.recorder_for(conf, args, triage_no_below=TRIAGE_NO_BELOW)
+
+    def _finish(rc: int, outcome: str | None) -> tuple[int, str | None]:
+        """Every exit writes the audit first, so a short run is still auditable."""
+        audit_rec.close(exit_code=rc, outcome=outcome)
+        if audit_rec.path is not None:
+            print(f"\nAudit: {audit_rec.path}  (read it with: brain/audit.py)")
+        return rc, outcome
+
     excl = dash.exclusion(conf.dashboard_base)
     if excl.links:
         print(f"Dashboard knows {len(excl.links)} link(s); "
@@ -205,9 +256,14 @@ def _run_pipeline(conf: "cfg.Config", args,
     print(sources.health_summary())
     if not raw:
         print("No jobs collected from any source.", file=sys.stderr)
-        return 1, "failure"
+        return _finish(1, "failure")
     jobs = sources.deduplicate(raw)
     print(f"After dedup: {len(jobs)}")
+    # Coverage starts here: one audit record per UNIQUE posting. Pre-dedup rows
+    # can only ever be counts — normalize_job discards the rows it rejects, and
+    # deduplicate() doesn't say which duplicate won.
+    audit_rec.seen(jobs)
+    audit_rec.counts(raw=len(raw), dedup=len(jobs), dedup_dropped=len(raw) - len(jobs))
 
     # 4. exclude already-considered (dashboard) + already-judged (local state) +
     #    positions already on the dashboard under ANY status. Boards re-post the
@@ -217,32 +273,61 @@ def _run_pipeline(conf: "cfg.Config", args,
     scored = state.load_scored()
     before = len(jobs)
 
-    def _blocked_position(j: dict) -> bool:
-        return dash.position_blocked(excl.blocked_positions,
-                                     j.get("company", ""), j.get("title", ""))
-
-    jobs = [j for j in jobs
-            if dash.normalize_url(j.get("url", "")) not in excl.links
-            and not state.already_scored(j, scored)
-            and not _blocked_position(j)]
+    # A loop, not a comprehension, so the audit can name WHICH of the three rules
+    # dropped each posting — "excluded" as one number can hide a fuzzy
+    # position match that killed a job you wanted.
+    kept: list[dict] = []
+    dropped: dict[str, int] = {}
+    for j in jobs:
+        rule = _exclusion_rule(j, excl, scored)
+        if rule is None:
+            kept.append(j)
+            audit_rec.note(j, exclude={"rule": "pass"})
+            continue
+        disposition, reason, detail = rule
+        dropped[disposition] = dropped.get(disposition, 0) + 1
+        audit_rec.decide(j, disposition, reason, exclude=detail)
+    jobs = kept
+    audit_rec.counts(eligible=len(jobs),
+                     excluded_known_link=dropped.get(audit.KNOWN_LINK, 0),
+                     excluded_already_judged=dropped.get(audit.ALREADY_JUDGED, 0),
+                     excluded_blocked_position=dropped.get(audit.BLOCKED_POSITION, 0))
     print(f"Excluded already-known/judged/known-position: {before - len(jobs)}; "
           f"remaining: {len(jobs)}")
+    if before - len(jobs):
+        print(f"  known link {dropped.get(audit.KNOWN_LINK, 0)} · "
+              f"already judged {dropped.get(audit.ALREADY_JUDGED, 0)} · "
+              f"blocked position {dropped.get(audit.BLOCKED_POSITION, 0)}"
+              + ("  (brain/audit.py --disposition blocked-position)"
+                 if dropped.get(audit.BLOCKED_POSITION) else ""))
     if not jobs:
         print("Nothing new to judge.")
-        return 0, "none"
+        return _finish(0, "none")
 
     # 5. heuristic prefilter -> top N (keyword echo, plus a semantic rerank
     #    when an embedding model is configured and answering)
     embedder = _build_embedder(conf)
+    # `trace` is the audit's only window into this stage: rank() returns survivors
+    # only, and the scores that decided everything else are otherwise lost.
+    prefilter: dict = {}
     candidates = heuristic.rank(jobs, conf.search.queries, args.top, embedder=embedder,
-                                seniority=getattr(conf.search, "seniority", ""))
+                                seniority=getattr(conf.search, "seniority", ""),
+                                trace=prefilter)
+    audit_rec.prefilter(jobs, candidates, prefilter)
+    audit_rec.counts(candidates=len(candidates),
+                     prefilter_kept=prefilter.get("kept"),
+                     prefilter_cutoff_score=prefilter.get("cutoff_score"))
     rescued = sum(1 for j in candidates
                   if "_sim" in j and j["_score"] < heuristic.EMBED_WEIGHT + heuristic.PREFILTER_THRESHOLD)
     print(f"Candidates after heuristic prefilter (top {args.top}): {len(candidates)}"
           + (f" ({rescued} with no keyword hit, kept on meaning)" if embedder and rescued else ""))
+    over_cap = (prefilter.get("kept") or 0) - len(candidates)
+    if over_cap > 0:
+        print(f"  {over_cap} posting(s) cleared the prefilter but lost the top-"
+              f"{args.top} cap — see them with: brain/audit.py --near-miss")
     if not candidates:
         print("No candidates cleared the heuristic prefilter.")
-        return 0, "none"
+        return _finish(0, "none")
 
     # 6. full posting text — concurrently: each fetch is one bounded, pinned
     #    request, and thirty of them in series was most of a minute of waiting.
@@ -256,7 +341,15 @@ def _run_pipeline(conf: "cfg.Config", args,
         j["_posting_text"] = _posting_text(j, text)
         if text:
             with_text += 1
+        # Lengths only, never the text itself — see audit.py's privacy note. The
+        # fetch layer collapses every failure (SSRF block, DNS, non-200, size cap,
+        # non-HTML) into None, so a miss is recorded as an opaque "no text".
+        audit_rec.note(j, fetch={"text": bool(text),
+                                 "text_chars": len(text or ""),
+                                 "description_chars": len(j.get("description") or ""),
+                                 "posting_chars": len(j["_posting_text"])})
     print(f"Full text fetched: {with_text}/{len(candidates)}")
+    audit_rec.counts(with_text=with_text)
 
     # 7. judge (+ optional CV-fit scoring of survivors)
     judge = Judge(conf.model, conf.ollama_base, conf.profile_text, excl.rejection_reasons)
@@ -290,6 +383,9 @@ def _run_pipeline(conf: "cfg.Config", args,
         if verdict is None:
             errors += 1
             print(f"[{i}/{len(candidates)}] ERROR  {j.get('title', '')[:50]!r}")
+            audit_rec.decide(j, audit.JUDGE_ERROR,
+                             "the model gave no usable verdict after two attempts",
+                             judge={"error": True, "model": conf.model})
             continue
         v, sc, why = verdict["verdict"], verdict["score"], verdict["why"]
         state.record(j, v, sc, scored)
@@ -298,7 +394,23 @@ def _run_pipeline(conf: "cfg.Config", args,
             triaged_out += 1
             flag += " [triage]"
         print(f"[{i}/{len(candidates)}] {v:5} {sc:3}{flag}  {j.get('title', '')[:50]!r}")
+        judged = {"verdict": v, "score": sc, "why": why,
+                  "disqualified": verdict.get("disqualified", False),
+                  "injection_suspected": verdict.get("injection_suspected", False),
+                  "triaged": bool(verdict.get("triaged")),
+                  "stage": "triage" if verdict.get("triaged") else "main",
+                  "model": verdict.get("model", "")}
         if v == "no":
+            # A triage-only 'no' is the skip most worth auditing: a small fast
+            # model ended it and the main model never saw the posting.
+            if verdict.get("triaged"):
+                reason = (f"the triage model {verdict.get('model') or '?'} alone said "
+                          f"no {sc}/100, under TRIAGE_NO_BELOW={TRIAGE_NO_BELOW}, so "
+                          f"{conf.model} never saw it"
+                          + (f" — {why}" if why else ""))
+            else:
+                reason = f"{conf.model} said no {sc}/100" + (f" — {why}" if why else "")
+            audit_rec.decide(j, audit.JUDGED_NO, reason, judge=judged)
             rejects.append({"link": j.get("url", ""), "reason": why or "no",
                             "source": "jobscout"})
         else:
@@ -316,6 +428,13 @@ def _run_pipeline(conf: "cfg.Config", args,
                         note += f" (gaps: {cv['gaps']})"
             # Freshness LAST, so the note keeps its machine-verdict prefix.
             note += _age_suffix(j.get("date"))
+            # "queued", not "added": the dashboard dedups server-side and returns
+            # only a batch total, so per-job "accepted as new" isn't knowable here.
+            audit_rec.decide(
+                j,
+                audit.PUBLISHED_MATCH if v == "match" else audit.PUBLISHED_MAYBE,
+                f"{conf.model} said {v} {sc}/100" + (f" — {why}" if why else ""),
+                judge=judged, publish={"queued": True, "note": note})
             survivors.append({
                 "Company": j.get("company", ""),
                 "Role": j.get("title", ""),
@@ -326,9 +445,15 @@ def _run_pipeline(conf: "cfg.Config", args,
     print(f"\nJudged {len(candidates)}: {len(survivors)} survivors, "
           f"{len(rejects)} rejected, {errors} errors"
           + (f" ({triaged_out} rejected by the triage model alone)." if triage else "."))
+    audit_rec.counts(survivors=len(survivors), rejects=len(rejects),
+                     judge_errors=errors, triaged_out=triaged_out)
+    # Checkpoint the audit before the publish leg — the scrape and the whole
+    # judging pass are behind us, and a crash in publishing shouldn't cost the
+    # record of it. Idempotent (atomic rename), so the final close supersedes it.
+    audit_rec.close()
     if errors == len(candidates):
         print("! Every judge call failed; no candidates were decided.", file=sys.stderr)
-        return 1, (None if args.dry_run else "failure")
+        return _finish(1, (None if args.dry_run else "failure"))
 
     # Repeat the degraded-source verdict at the END, where the eye lands: the
     # health table above scrolls away behind the judging pass, and a broken
@@ -347,13 +472,17 @@ def _run_pipeline(conf: "cfg.Config", args,
         # A dry run records nothing, so a later real run will judge AND publish
         # these rather than skipping them as already-scored.
         print("Dry run — not publishing (and not recording these as judged).")
-        return 0, None
+        # The audit IS written, which makes --dry-run the cheap way to test a
+        # filtering change. Nothing lands in scored.json, so the next real run
+        # audits these same postings again.
+        return _finish(0, None)
     added = _publish_durable(conf.dashboard_base, survivors, rejects)
     state.save_scored(scored)
     if report is not None and (added or 0) > 0:
         report["survivors"] = survivors
+    audit_rec.counts(published_added=added or 0)
     # Binary outcome — the generic body carries no count, just new-vs-none.
-    return 0, ("new" if (added or 0) > 0 else "none")
+    return _finish(0, ("new" if (added or 0) > 0 else "none"))
 
 
 def _build_triage(conf: "cfg.Config", rejection_reasons: list[str]):
@@ -375,8 +504,15 @@ def _judge_two_stage(judge, triage, job: dict) -> dict | None:
         if (first is not None and first["verdict"] == "no"
                 and first["score"] < TRIAGE_NO_BELOW):
             first["triaged"] = True
+            # Which model actually ended it — the audit log's reason for a
+            # triage-only 'no' is meaningless without the name. getattr because
+            # the test fakes have no .model, and an audit nicety must not break them.
+            first["model"] = getattr(triage, "model", "")
             return first
-    return judge.judge(job)
+    out = judge.judge(job)
+    if out is not None:
+        out.setdefault("model", getattr(judge, "model", ""))
+    return out
 
 
 def _lookback(args) -> int:

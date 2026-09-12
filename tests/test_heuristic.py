@@ -112,5 +112,113 @@ class TestSemanticRank(unittest.TestCase):
         self.assertEqual([j["title"] for j in ranked], ["Backend platform engineer"])
 
 
+class TestTrace(unittest.TestCase):
+    """rank() returns survivors only, so `trace` is the audit log's one chance to
+    learn why everything else was dropped."""
+
+    JOBS = TestSemanticRank.JOBS
+
+    def _jobs(self):
+        return [dict(j) for j in self.JOBS]
+
+    def test_changes_nothing_about_the_ranking(self):
+        """The out-param must be inert — an audit that perturbs the thing it
+        audits is worthless."""
+        plain = H.rank(self._jobs(), ["backend platform"], top_n=3)
+        traced = H.rank(self._jobs(), ["backend platform"], top_n=3, trace={})
+        self.assertEqual([j["title"] for j in plain], [j["title"] for j in traced])
+        self.assertEqual([j["_score"] for j in plain], [j["_score"] for j in traced])
+
+    def test_one_entry_per_input_job_in_input_order(self):
+        jobs = self._jobs()
+        trace = {}
+        H.rank(jobs, ["backend platform"], top_n=2, trace=trace)
+        self.assertEqual(len(trace["jobs"]), len(jobs))
+        self.assertEqual(trace["cap"], 2)
+        self.assertEqual(trace["threshold"], H.PREFILTER_THRESHOLD)
+        self.assertFalse(trace["embedded"])
+
+    def test_keyword_and_semantic_components_are_separable(self):
+        """_score += semantic destroys the keyword value, so the trace has to have
+        captured it on the way past."""
+        table = {"Backend platform engineer": [0.9, 0.1, 0.0],
+                 "Documentation": [0.8, 0.2, 0.0],
+                 "backend platform": [1.0, 0.0, 0.0]}
+        jobs = self._jobs()
+        trace = {}
+        H.rank(jobs, ["backend platform"], top_n=10,
+               embedder=_FakeEmbedder(table), trace=trace)
+        self.assertTrue(trace["embedded"])
+        keywords = H._keywords(["backend platform"])
+        for job, entry in zip(jobs, trace["jobs"]):
+            with self.subTest(title=job["title"]):
+                self.assertEqual(entry["keyword_score"] + entry["semantic_points"],
+                                 entry["score"])
+                self.assertEqual(
+                    entry["keyword_score"],
+                    H.score(job["title"], job["description"], keywords))
+
+    def test_marks_cleared_vs_over_cap(self):
+        jobs = [{"title": "backend platform", "description": "backend platform"},
+                {"title": "backend", "description": ""},
+                {"title": "Barista", "description": "coffee"}]
+        trace = {}
+        returned = H.rank(jobs, ["backend platform"], top_n=1, trace=trace)
+        by_title = {j["title"]: e for j, e in zip(jobs, trace["jobs"])}
+        # Cleared the filter and was judged.
+        self.assertTrue(by_title["backend platform"]["returned"])
+        # Cleared the filter, lost the cap — the near-miss case.
+        self.assertTrue(by_title["backend"]["cleared"])
+        self.assertFalse(by_title["backend"]["returned"])
+        # Never cleared the filter at all.
+        self.assertFalse(by_title["Barista"]["cleared"])
+        self.assertEqual(trace["cutoff_score"], returned[-1]["_score"])
+        self.assertEqual(trace["kept"], 2)
+
+    def test_cutoff_score_is_none_when_nothing_survives(self):
+        trace = {}
+        H.rank([{"title": "Barista", "description": "coffee"}],
+               ["backend"], top_n=5, trace=trace)
+        self.assertIsNone(trace["cutoff_score"])
+
+    def test_rescued_marks_the_zero_keyword_outlier(self):
+        table = {"Backend platform engineer": [0.9, 0.1, 0.0],
+                 "Documentation": [0.8, 0.2, 0.0],
+                 "backend platform": [1.0, 0.0, 0.0]}
+        jobs = self._jobs()
+        trace = {}
+        H.rank(jobs, ["backend platform"], top_n=10,
+               embedder=_FakeEmbedder(table), trace=trace)
+        by_title = {j["title"]: e for j, e in zip(jobs, trace["jobs"])}
+        docs = by_title["Documentation Engineer"]
+        self.assertEqual(docs["keyword_score"], 0)
+        self.assertTrue(docs["rescued"])        # kept on meaning alone
+        self.assertTrue(docs["cleared"])
+        # A keyword match is not a rescue.
+        self.assertFalse(by_title["Backend platform engineer"]["rescued"])
+
+    def test_a_high_final_score_can_still_be_dropped(self):
+        """The trap the audit's wording depends on: rank() tests the KEYWORD score
+        against the threshold before adding the semantic points, so a dropped job
+        can carry a final _score far above the threshold. 'Below threshold' would
+        be a lie; the disposition says 'no match' instead."""
+        # Barista's similarity (0.75) is high enough to earn most of EMBED_WEIGHT
+        # once min-max normalised, but still under the batch's mean + 1.5σ, so it
+        # is NOT rescued — the exact corner where score and survival disagree.
+        table = {"Backend platform engineer": [1.0, 0.0, 0.0],
+                 "Barista": [0.75, 0.6614, 0.0],
+                 "backend platform": [1.0, 0.0, 0.0]}
+        jobs = self._jobs()
+        trace = {}
+        ranked = H.rank(jobs, ["backend platform"], top_n=10,
+                        embedder=_FakeEmbedder(table), trace=trace)
+        by_title = {j["title"]: e for j, e in zip(jobs, trace["jobs"])}
+        barista = by_title["Barista"]
+        self.assertNotIn("Barista", [j["title"] for j in ranked])
+        self.assertFalse(barista["cleared"])
+        self.assertEqual(barista["keyword_score"], 0)
+        self.assertGreater(barista["score"], H.PREFILTER_THRESHOLD)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -91,16 +91,27 @@ def _similarities(jobs: list[dict], intent: str, embedder) -> list[float] | None
 
 
 def rank(jobs: list[dict], queries: list[str], top_n: int,
-         embedder=None, seniority: str = "") -> list[dict]:
+         embedder=None, seniority: str = "",
+         trace: dict | None = None) -> list[dict]:
     """Annotate each job with a heuristic `_score`, drop those below the
     threshold, and return the strongest `top_n`, best first.
 
     With an embedder, `_score` also carries a normalised semantic component
     (and `_sim` the raw cosine), and semantically outlying postings survive
-    the threshold even with zero keyword hits."""
+    the threshold even with zero keyword hits.
+
+    `trace`, when given, is filled with why EVERY input job did or didn't make
+    the cut — this function is the pipeline's biggest discarder and the return
+    value only carries survivors, so without the out-param the reasons are
+    unrecoverable (see brain/audit.py). Filling it changes no ranking."""
     keywords = _keywords(queries)
+    # Kept alongside `_score` because the embedding branch below does
+    # `_score += semantic` — it DESTROYS the keyword component, so an audit that
+    # wants to report "12 keyword + 13 meaning" has to capture it here or not at all.
+    keyword_scores = []
     for j in jobs:
         j["_score"] = score(j.get("title", ""), j.get("description", ""), keywords)
+        keyword_scores.append(j["_score"])
 
     sims = _similarities(jobs, intent_text(queries, seniority), embedder)
     if sims is None:
@@ -120,4 +131,42 @@ def rank(jobs: list[dict], queries: list[str], top_n: int,
             if keyword_hit or (std > 0 and sim >= rescue_at):
                 kept.append(j)
     kept.sort(key=lambda j: j["_score"], reverse=True)
-    return kept[:top_n]
+    returned = kept[:top_n]
+    if trace is not None:
+        _fill_trace(trace, jobs, keyword_scores, kept, returned, top_n,
+                    embedded=sims is not None)
+    return returned
+
+
+def _fill_trace(trace: dict, jobs: list[dict], keyword_scores: list[int],
+                kept: list[dict], returned: list[dict], top_n: int,
+                embedded: bool) -> None:
+    """Record, per INPUT job, whether it cleared the prefilter and where it
+    ranked — enough for the audit log to separate the two very different ways a
+    job is dropped here: it never cleared the filter, or it cleared and then lost
+    the top_n cap. Keyed by `id()`, which is safe only because every dict in
+    `jobs` is still alive on this line."""
+    rank_of = {id(j): i for i, j in enumerate(kept)}
+    returned_ids = {id(j) for j in returned}
+    trace["threshold"] = PREFILTER_THRESHOLD
+    trace["cap"] = top_n
+    trace["kept"] = len(kept)
+    trace["embedded"] = embedded
+    # The lowest score that still made it — the reference line for "near miss".
+    trace["cutoff_score"] = returned[-1]["_score"] if returned else None
+    trace["jobs"] = [
+        {
+            "keyword_score": kw,
+            # _score is keyword + semantic by now, so the difference IS the
+            # semantic contribution (0 when no embedder ran).
+            "semantic_points": j["_score"] - kw,
+            "score": j["_score"],
+            "sim": j.get("_sim"),
+            # Survived on meaning alone: no keyword hit, yet kept anyway.
+            "rescued": embedded and kw < PREFILTER_THRESHOLD and id(j) in rank_of,
+            "cleared": id(j) in rank_of,
+            "returned": id(j) in returned_ids,
+            "rank": rank_of.get(id(j)),
+        }
+        for j, kw in zip(jobs, keyword_scores)
+    ]

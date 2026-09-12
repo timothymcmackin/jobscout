@@ -196,6 +196,61 @@ class TestFuzzyPositionMatching(unittest.TestCase):
         self.assertFalse(D.position_blocked(blocked, "", "Senior Data Engineer"))
 
 
+class TestBlockingPosition(unittest.TestCase):
+    """A fuzzy match here HIDES a job, so the audit log has to be able to name the
+    dashboard row responsible — a bool can't be checked by a human."""
+
+    def setUp(self):
+        self.blocked = {"acme": {D.normalize_text("Senior Data Engineer")}}
+
+    def test_names_the_matched_row(self):
+        self.assertEqual(
+            D.blocking_position(self.blocked, "Acme, Inc.", "Senior Data Engineer (Remote)"),
+            ("acme", D.normalize_text("Senior Data Engineer")))
+
+    def test_none_when_nothing_matches(self):
+        self.assertIsNone(D.blocking_position(self.blocked, "Other Co", "Senior Data Engineer"))
+        self.assertIsNone(D.blocking_position(self.blocked, "Acme, Inc.", "Barista"))
+
+    def test_none_when_company_or_title_empty(self):
+        self.assertIsNone(D.blocking_position(self.blocked, "", "Senior Data Engineer"))
+        self.assertIsNone(D.blocking_position(self.blocked, "Acme, Inc.", ""))
+
+    def test_agrees_with_position_blocked(self):
+        """position_blocked is now a wrapper; pin that they can't drift apart."""
+        cases = [
+            ("Acme, Inc.", "Senior Data Engineer (Remote)"),
+            ("Acme LLC", "Data Engineer"),
+            ("Other Co", "Senior Data Engineer"),
+            ("Acme, Inc.", "Technical Recruiter"),
+            ("", "Senior Data Engineer"),
+            ("Acme, Inc.", ""),
+        ]
+        for company, title in cases:
+            with self.subTest(company=company, title=title):
+                self.assertEqual(
+                    D.position_blocked(self.blocked, company, title),
+                    D.blocking_position(self.blocked, company, title) is not None)
+
+    def test_match_is_stable_when_several_titles_match(self):
+        """Sets don't iterate in a stable order; the reported pair must anyway, or
+        the same block reads differently from one run to the next."""
+        blocked = {"acme": {D.normalize_text("Data Engineer"),
+                            D.normalize_text("Senior Data Engineer")}}
+        first = D.blocking_position(blocked, "Acme, Inc.", "Data Engineer")
+        for _ in range(5):
+            self.assertEqual(D.blocking_position(blocked, "Acme, Inc.", "Data Engineer"),
+                             first)
+
+    def test_keeps_scanning_past_a_company_whose_titles_dont_match(self):
+        """The original `and any(...)` didn't stop at the first company match, and
+        neither may the rewrite."""
+        blocked = {"acme": {D.normalize_text("Barista")},
+                   "acme inc": {D.normalize_text("Senior Data Engineer")}}
+        self.assertIsNotNone(
+            D.blocking_position(blocked, "Acme, Inc.", "Senior Data Engineer"))
+
+
 class TestExclusionPositions(unittest.TestCase):
     def setUp(self):
         self._get = D._get

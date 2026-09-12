@@ -2,6 +2,42 @@
 
 All notable changes to JobScout are documented here.
 
+## v1.8 - 2026-09-12
+
+### Added
+
+- **An audit log of every posting considered.** Each run writes one JSONL file to
+  `brain/state/audit/` recording every unique posting it saw and the reason it was
+  or wasn't shown to you — which of the three exclusion rules fired, the prefilter
+  scores (keyword and semantic, separately), the fetch outcome, and the judge's
+  verdict and one-line reason. Read it with **`brain/audit.py`**: `--drops` groups
+  everything that wasn't published by cause, `--near-miss` shows the best postings
+  that cleared the prefilter but lost the `--top` cap, `--disposition
+  blocked-position` names the dashboard row whose fuzzy title match hid a job, and
+  `--search` finds a posting across retained runs. Always on, written on a
+  `--dry-run` too, kept 14 days (`"audit_retain_days"`), and incapable of failing a
+  run — an audit error disables the log and lets the run finish. It stores posting
+  URLs, titles and scores but never posting text, and nothing from your profile or
+  CV.
+
+### Changed
+
+- **The exclusion count is now broken out by cause.** A run printed one combined
+  "excluded" total covering three different rules; it now also prints how many came
+  from a known link, the local ledger, and a fuzzy (company, title) match — the
+  last being the one that can silently hide a job you wanted.
+- **`dashboard.blocking_position`** returns the dashboard entry that suppressed a
+  posting; `position_blocked` stays as a thin boolean wrapper over it.
+- **`heuristic.rank`** takes an optional `trace` out-param recording why every
+  input posting did or didn't survive. It returns only survivors, so without this
+  the scores behind the biggest drop in the pipeline were unrecoverable.
+
+### Fixed
+
+- **Unicode line breaks no longer tear a log record in half.** `json.dumps` leaves
+  NEL (U+0085) and U+2028/U+2029 raw, and `str.splitlines()` treats them as line
+  breaks — real job titles carry them, so records are now escaped on write.
+
 ## v1.7 - 2026-09-10
 
 ### Added

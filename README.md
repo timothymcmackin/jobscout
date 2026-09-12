@@ -117,7 +117,8 @@ Once you're set up, **make sure Ollama is running**, then double-click
 2. Runs the **search** — scrapes the sources, fetches each posting's full text,
    judges every one against your profile, and publishes the good matches to the
    dashboard as **Potential** (this can take several minutes; your Mac is kept
-   awake while it runs)
+   awake while it runs). Every posting it considered is logged with the reason it
+   was or wasn't shown — see [the audit log](#why-didnt-i-see-that-job-the-audit-log)
 3. Opens the dashboard in your browser to review, and keeps it running until you
    press **Ctrl-C**.
 
@@ -213,6 +214,116 @@ To make the intent explicit when you want local-model help refining your setup:
 ```bash
 ./2-search-jobs.command --assist-profile
 ```
+
+## Why didn't I see that job? (the audit log)
+
+Every run records each posting it considered and why it did or didn't reach your
+dashboard. Read it with:
+
+```bash
+.venv/bin/python brain/audit.py
+```
+
+That prints the last run's summary — how many postings each stage dropped, and why:
+
+```
+Run 20260912-190642 · 2026-09-12 15:06 · 2m58s
+
+  already-judged         69   an earlier run already decided it
+  prefilter-no-match    373   no keyword hit, and similarity wasn't an outlier
+  prefilter-over-cap    285   cleared the prefilter, then lost the --top cap   <-- worth a look
+  judged-no               4   the model said no
+  published-maybe         1   published to the dashboard as a maybe
+```
+
+The dispositions, in pipeline order:
+
+| Disposition | What happened |
+| --- | --- |
+| `known-link` | The link is already on your dashboard. |
+| `already-judged` | An earlier run decided it; the record names that verdict and date. |
+| `blocked-position` | A dashboard row's (company, title) **fuzzily** matched it. |
+| `prefilter-no-match` | No search term appeared in it, and (with `embed_model`) its meaning wasn't close enough either. |
+| `prefilter-over-cap` | It cleared the prefilter but `--top N` only judges the best N. |
+| `judge-error` | The model returned nothing usable after a retry. |
+| `judged-no` | The model rejected it; the record carries its one-line reason. |
+| `published-match` / `published-maybe` | Sent to your dashboard as **Potential**. |
+
+### The two worth checking
+
+**`prefilter-over-cap`** is the most likely way a job you wanted got skipped: it
+passed the filter and then simply lost the `--top` cap. See them best-first:
+
+```bash
+.venv/bin/python brain/audit.py --near-miss
+```
+
+```
+Run 20260912-190642 — the prefilter kept 290, --top 5 judged 5; the lowest one judged scored 18.
+
+    18   kw  18 + sem   0
+         Senior Professional Services Technical Architect    GitLab
+         https://www.workingnomads.com/jobs/senior-professional-services-technical-architect-gitlab
+```
+
+If good jobs are sitting here, raise the cap: `./2-search-jobs.command --top 60`.
+
+**`blocked-position`** is the riskiest filter, because a *fuzzy* title match can
+hide a job you wanted. The log names the exact dashboard row responsible:
+
+```bash
+.venv/bin/python brain/audit.py --disposition blocked-position
+```
+
+```
+  Senior Technical Writer — Acme, Inc.   (Greenhouse (acme), posted 2026-09-11)
+    https://boards.greenhouse.io/acme/jobs/7
+    blocked by the dashboard row  company "acme"  title "senior technical writer"
+    this job normalized to        company "acme inc"  title "senior technical writer remote"
+```
+
+If that match is wrong, edit or delete the dashboard row it names.
+
+### Other views
+
+```bash
+brain/audit.py --drops            every posting that wasn't published, grouped by cause
+brain/audit.py --triage-only      what the small triage model rejected on its own
+brain/audit.py --search "acme"    find a posting across every retained run
+brain/audit.py --runs             list the retained runs
+brain/audit.py --run ID           pick an older run
+brain/audit.py --json             raw JSONL, for piping to jq
+```
+
+`--dry-run` writes the audit too, so it's the cheap way to test a filter change
+without publishing anything:
+
+```bash
+.venv/bin/python brain/run.py --dry-run --top 5
+```
+
+(A dry run deliberately records nothing in `scored.json`, so the next real run
+considers those same postings again.)
+
+### What it stores, and for how long
+
+One file per run in `brain/state/audit/`, kept **14 days** — set
+`"audit_retain_days"` in `config.json` to change that. It's a diagnostic, not an
+archive; delete the folder whenever you like, nothing depends on it.
+
+Each record holds the posting's URL, title, company, source, date, its scores, and
+the judge's one-line reason. It does **not** store posting text — only character
+counts — and nothing from your `profile.md` or CV. Nothing in it is ever
+transmitted anywhere, and `brain/state/` is gitignored.
+
+Two honest limits:
+
+- A failed page fetch is recorded as an opaque **`no-text`**. The fetcher collapses
+  an SSRF-policy block, a 403, a JavaScript-only page, a size cap and a DNS failure
+  into one "no text" result, and separating them isn't worth loosening that guard.
+- `published-*` means *queued to your dashboard*. The dashboard de-duplicates
+  server-side and reports only a batch total, so per-posting "this row was new"
+  isn't knowable; the run's total is in the header's `published_added`.
 
 ## Adding a CV later
 

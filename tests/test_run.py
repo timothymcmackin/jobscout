@@ -5,6 +5,7 @@ persisted to brain/state/pending.json before the network call, kept on failure
 (merged with any prior unpublished results), and cleared only on success.
 """
 
+import json
 import tempfile
 import unittest
 from datetime import date
@@ -12,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pathsetup  # noqa: F401
+import audit as A
 import run
 import state as ST
 
@@ -215,10 +217,10 @@ class TestAgeSuffix(unittest.TestCase):
                 self.assertEqual(run._age_suffix(bad, self.TODAY), "")
 
 
-class TestPipelineOrdering(unittest.TestCase):
-    """The durable-publish invariant (H2): the outbox is persisted BEFORE the run
-    is recorded as scored, so a posting is never marked 'already judged' (and thus
-    skipped forever) unless it's also safely queued."""
+class _PipelineCase(unittest.TestCase):
+    """Harness for calling _run_pipeline directly: a temp state dir (audit
+    included), the two durability writes wrapped to record their order, and the
+    I/O-bound stages stubbed while the real merge/persist path stays live."""
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -229,6 +231,11 @@ class TestPipelineOrdering(unittest.TestCase):
         ST.PENDING_FILE = self.dir / "pending.json"
         self._last_run = ST.LAST_RUN_FILE
         ST.LAST_RUN_FILE = self.dir / "last_run.json"
+        # Point the audit at the temp dir too. Without this the suite writes real
+        # run-*.jsonl files into brain/state/audit/ — the mistake fetch.PAGE_CACHE_DIR
+        # already makes.
+        self._audit_dir = A.AUDIT_DIR
+        A.AUDIT_DIR = self.dir / "audit"
 
         # Record the order of the two durability writes, calling through so the
         # pipeline still behaves for real.
@@ -262,6 +269,7 @@ class TestPipelineOrdering(unittest.TestCase):
         (ST.STATE_DIR, ST.SCORED_FILE, ST.PENDING_FILE,
          ST.save_pending, ST.save_scored) = self._state
         ST.LAST_RUN_FILE = self._last_run
+        A.AUDIT_DIR = self._audit_dir
         for (mod, name), orig in self._mods.items():
             setattr(mod, name, orig)
 
@@ -270,6 +278,12 @@ class TestPipelineOrdering(unittest.TestCase):
             model="m", dashboard_base="http://x", ollama_base="http://o",
             search=SimpleNamespace(queries=["q"]), extra_rss=[],
             extra_jobspy_locations=[], profile_text="p", cv_path=None, ntfy=None)
+
+
+class TestPipelineOrdering(_PipelineCase):
+    """The durable-publish invariant (H2): the outbox is persisted BEFORE the run
+    is recorded as scored, so a posting is never marked 'already judged' (and thus
+    skipped forever) unless it's also safely queued."""
 
     def test_outbox_persisted_before_scored(self):
         args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
@@ -365,6 +379,201 @@ class TestPipelineOrdering(unittest.TestCase):
         self.assertEqual((rc, outcome), (1, "failure"))
         self.assertEqual(self.order, [])
         self.assertFalse(ST.SCORED_FILE.exists())
+
+
+class TestAuditTrail(_PipelineCase):
+    """Every posting the pipeline sees must end up in the audit with a disposition
+    that names the rule responsible — otherwise "did it skip something I wanted?"
+    stays unanswerable."""
+
+    def _audit(self):
+        """The single run file this pipeline run wrote, parsed."""
+        files = sorted(A.AUDIT_DIR.glob("run-*.jsonl"))
+        self.assertEqual(len(files), 1, f"expected one audit file, got {files}")
+        run_ = A.load_run(files[0])
+        self.assertEqual(run_.bad_lines, 0)
+        return run_
+
+    def _by_url(self):
+        return {j["url"]: j for j in self._audit().jobs}
+
+    def test_every_post_dedup_posting_gets_a_record(self):
+        jobs = [{"url": f"https://x.com/{i}", "title": f"T{i}", "company": "C",
+                 "description": "d"} for i in range(3)]
+        run.sources.collect = lambda *a, **k: [dict(j) for j in jobs]
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        self.assertEqual(len(self._audit().jobs), 3)
+
+    def test_the_three_exclusion_causes_are_distinguished(self):
+        jobs = [
+            {"url": "https://x.com/known", "title": "T0", "company": "C",
+             "description": "d"},
+            {"url": "https://x.com/judged", "title": "T1", "company": "C",
+             "description": "d"},
+            {"url": "https://x.com/blocked", "title": "Senior Data Engineer",
+             "company": "Acme, Inc.", "description": "d"},
+            {"url": "https://x.com/fresh", "title": "T3", "company": "C",
+             "description": "d"},
+        ]
+        run.sources.collect = lambda *a, **k: [dict(j) for j in jobs]
+        # The fake Exclusion is built positionally elsewhere and leans on the
+        # blocked_positions default; here all three fields matter.
+        run.dash.exclusion = lambda base: run.dash.Exclusion(
+            {"https://x.com/known"}, [],
+            {"acme": {run.dash.normalize_text("Senior Data Engineer")}})
+        ST.save_scored({"https://x.com/judged": {
+            "scored_at": "2026-09-05T08:11:00+00:00", "verdict": "no", "score": 12}})
+
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        by_url = self._by_url()
+        self.assertEqual(by_url["https://x.com/known"]["disposition"], A.KNOWN_LINK)
+        self.assertEqual(by_url["https://x.com/judged"]["disposition"], A.ALREADY_JUDGED)
+        self.assertEqual(by_url["https://x.com/blocked"]["disposition"],
+                         A.BLOCKED_POSITION)
+        self.assertEqual(by_url["https://x.com/fresh"]["disposition"],
+                         A.PUBLISHED_MATCH)
+        # The already-judged record carries the earlier verdict, so the log can
+        # explain the skip without cross-referencing scored.json.
+        prev = by_url["https://x.com/judged"]["stages"]["exclude"]
+        self.assertEqual(prev["prev_verdict"], "no")
+        self.assertEqual(prev["prev_score"], 12)
+        # The blocked record names the dashboard row responsible.
+        blocked = by_url["https://x.com/blocked"]["stages"]["exclude"]
+        self.assertEqual(blocked["matched_company"], "acme")
+        self.assertEqual(blocked["matched_title"],
+                         run.dash.normalize_text("Senior Data Engineer"))
+
+    def test_exclusion_counts_match_the_printed_total(self):
+        jobs = [{"url": "https://x.com/known", "title": "T", "company": "C",
+                 "description": "d"},
+                {"url": "https://x.com/fresh", "title": "T", "company": "C",
+                 "description": "d"}]
+        run.sources.collect = lambda *a, **k: [dict(j) for j in jobs]
+        run.dash.exclusion = lambda base: run.dash.Exclusion(
+            {"https://x.com/known"}, [])
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        counts = self._audit().counts
+        self.assertEqual(counts["dedup"], 2)
+        self.assertEqual(counts["excluded_known_link"], 1)
+        self.assertEqual(counts["eligible"], 1)
+
+    def test_exclusion_order_is_first_match_wins(self):
+        """A posting that is BOTH a known link and already judged is attributed to
+        the first rule, so the count can't double-report it."""
+        job = {"url": "https://x.com/both", "title": "T", "company": "C",
+               "description": "d"}
+        run.sources.collect = lambda *a, **k: [dict(job)]
+        run.dash.exclusion = lambda base: run.dash.Exclusion({"https://x.com/both"}, [])
+        ST.save_scored({"https://x.com/both": {
+            "scored_at": "2026-09-05T08:11:00+00:00", "verdict": "no", "score": 5}})
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        counts = self._audit().counts
+        self.assertEqual(counts["excluded_known_link"], 1)
+        self.assertEqual(counts["excluded_already_judged"], 0)
+
+    def test_a_published_match_records_its_verdict_and_note(self):
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        (rec,) = self._audit().jobs
+        self.assertEqual(rec["disposition"], A.PUBLISHED_MATCH)
+        self.assertEqual(rec["stages"]["judge"]["verdict"], "match")
+        self.assertTrue(rec["stages"]["publish"]["queued"])
+        self.assertIn("match", rec["stages"]["publish"]["note"])
+        # Lengths only — posting text must never reach the log.
+        self.assertEqual(rec["stages"]["fetch"]["text_chars"], len("posting text"))
+        self.assertNotIn("posting text", json.dumps(rec))
+
+    def test_a_triage_only_no_is_recorded_with_the_model_that_ended_it(self):
+        jobs = [{"url": f"https://x.com/{i}", "title": t, "company": "C",
+                 "description": "d"}
+                for i, t in enumerate(("Barista", "Writer"))]
+        run.sources.collect = lambda *a, **k: [dict(j) for j in jobs]
+        triage = _Triage({"Barista": {"verdict": "no", "score": 3, "why": "coffee"}})
+        triage.model = "small"
+        orig = run._build_triage
+        run._build_triage = lambda conf, reasons: triage
+        try:
+            args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+            run._run_pipeline(self._conf(), args)
+        finally:
+            run._build_triage = orig
+        judged = self._by_url()["https://x.com/0"]
+        self.assertEqual(judged["disposition"], A.JUDGED_NO)
+        self.assertTrue(judged["stages"]["judge"]["triaged"])
+        self.assertEqual(judged["stages"]["judge"]["stage"], "triage")
+        self.assertEqual(judged["stages"]["judge"]["model"], "small")
+        # The reason has to say the main model never saw it — that's the point.
+        self.assertIn("small", judged["reason"])
+        self.assertIn("never saw it", judged["reason"])
+
+    def test_a_judge_error_is_recorded_not_lost(self):
+        run.Judge = _FailingJudge
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        rc, _ = run._run_pipeline(self._conf(), args)
+        self.assertEqual(rc, 1)
+        (rec,) = self._audit().jobs
+        self.assertEqual(rec["disposition"], A.JUDGE_ERROR)
+        self.assertTrue(rec["stages"]["judge"]["error"])
+
+    def test_written_on_a_dry_run_without_polluting_state(self):
+        args = SimpleNamespace(top=30, dry_run=True, publish_only=False)
+        rc, outcome = run._run_pipeline(self._conf(), args)
+        self.assertEqual((rc, outcome), (0, None))
+        self.assertEqual(self.order, [])            # the existing invariant holds
+        self.assertFalse(ST.SCORED_FILE.exists())
+        audit_run = self._audit()
+        self.assertTrue(audit_run.header["dry_run"])
+        self.assertEqual(audit_run.jobs[0]["disposition"], A.PUBLISHED_MATCH)
+
+    def test_written_when_nothing_survives_exclusion(self):
+        run.dash.exclusion = lambda base: run.dash.Exclusion({"https://x.com/1"}, [])
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        rc, outcome = run._run_pipeline(self._conf(), args)
+        self.assertEqual((rc, outcome), (0, "none"))
+        self.assertEqual(self._audit().jobs[0]["disposition"], A.KNOWN_LINK)
+
+    def test_written_when_nothing_clears_the_prefilter(self):
+        run.heuristic.rank = lambda jobs, queries, top, **kw: []
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        rc, outcome = run._run_pipeline(self._conf(), args)
+        self.assertEqual((rc, outcome), (0, "none"))
+        self.assertEqual(self._audit().jobs[0]["disposition"], A.PREFILTER_NO_MATCH)
+
+    def test_an_empty_scrape_still_leaves_a_header_to_explain_itself(self):
+        """No postings to record, but the run happened — and the header's source
+        health is exactly what answers "why did I get nothing that day?"."""
+        run.sources.collect = lambda *a, **k: []
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        rc, outcome = run._run_pipeline(self._conf(), args)
+        self.assertEqual((rc, outcome), (1, "failure"))
+        audit_run = self._audit()
+        self.assertEqual(audit_run.jobs, [])
+        self.assertEqual(audit_run.header["outcome"], "failure")
+        self.assertIn("source_health", audit_run.header)
+
+    def test_written_after_scored_and_never_between_the_two(self):
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        self.assertEqual(self.order, ["pending", "scored"])
+        self.assertEqual(len(self._audit().jobs), 1)
+
+    def test_an_audit_failure_never_fails_the_run(self):
+        def boom(*a, **k):
+            raise OSError("disk full")
+
+        original = A.Recorder._close
+        A.Recorder._close = boom
+        try:
+            args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+            rc, outcome = run._run_pipeline(self._conf(), args)
+        finally:
+            A.Recorder._close = original
+        self.assertEqual((rc, outcome), (0, "new"))      # the run still succeeds
+        self.assertEqual(self.order, ["pending", "scored"])
 
 
 class _Triage:
