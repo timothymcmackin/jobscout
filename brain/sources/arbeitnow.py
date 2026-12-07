@@ -9,6 +9,8 @@ from .http import fetch_json
 
 ARBEITNOW_API = "https://www.arbeitnow.com/api/job-board-api"
 MAX_API_ENTRIES = 100
+# The feed is a full page of HTML descriptions (~4 MB), over the default cap.
+MAX_RESPONSE_BYTES = 8_000_000
 
 
 def _iso_from_epoch(value: object) -> object:
@@ -24,7 +26,7 @@ def _iso_from_epoch(value: object) -> object:
 
 def collect_arbeitnow(_conf) -> Iterator[dict]:
     # Jobs live under the top-level "data" array (verified against the live API).
-    data = fetch_json(ARBEITNOW_API)
+    data = fetch_json(ARBEITNOW_API, max_bytes=MAX_RESPONSE_BYTES)
     if not isinstance(data, dict) or not isinstance(data.get("data"), list):
         raise ValueError("unexpected response shape")
 

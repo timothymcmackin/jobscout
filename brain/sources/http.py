@@ -14,10 +14,11 @@ class SourceFetchError(RuntimeError):
     """Raised when a source response cannot be fetched or safely decoded."""
 
 
-def fetch_json(url: str, timeout: float = API_TIMEOUT) -> object:
+def fetch_json(url: str, timeout: float = API_TIMEOUT,
+               max_bytes: int = MAX_API_BYTES) -> object:
     """Fetch a board API's JSON through the shared SSRF guard."""
     response = fetch.fetch_url_safe(
-        url, accept="application/json", timeout=timeout, max_bytes=MAX_API_BYTES)
+        url, accept="application/json", timeout=timeout, max_bytes=max_bytes)
     if response is None:
         raise SourceFetchError("request failed")
     try:
