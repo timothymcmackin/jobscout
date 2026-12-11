@@ -2,6 +2,29 @@
 
 All notable changes to JobScout are documented here.
 
+## Unreleased
+
+### Changed
+
+- **A posting with no readable text is no longer scored.** LinkedIn search
+  results carry no description, so when the page fetch also failed, the judge
+  saw only a title and guessed a score ("maybe 55/100: the posting is empty…").
+  A posting with under 200 characters of text now skips the judge and goes to
+  the dashboard with an *"unread: couldn't read the posting text"* note. The
+  audit log records it as `published-unread`.
+- **LinkedIn pages are fetched one at a time, with retries.** LinkedIn
+  answers about half of job-page requests with HTTP 429 ("too many
+  requests"), so 9 of 15 LinkedIn pages failed in one run. They're now fetched
+  serially with a pause before each, and a failed fetch is retried up to four
+  times after longer pauses. Other hosts are still fetched concurrently.
+
+### Fixed
+
+- **The audit tests no longer depend on today's date.** Their fixtures are
+  dated September 2026, so once that was more than 14 days ago, log pruning
+  deleted each test's log as soon as it was written. The tests now pin the
+  audit clock.
+
 ## v1.8 - 2026-09-12
 
 ### Added

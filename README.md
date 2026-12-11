@@ -175,7 +175,18 @@ final, everything else still goes to your main model. On a slow machine this
 cuts most of the judging time.
 
 **Boards and page fetches run concurrently**, so a run takes about as long as
-its slowest board rather than the sum of all of them.
+its slowest board rather than the sum of all of them. The exception is
+LinkedIn, which turns away about half of requests ("429 Too Many Requests"):
+its posting pages are fetched one at a time, with a short pause before each,
+and a failed fetch is retried up to four times.
+
+**A posting it couldn't read isn't scored.** LinkedIn search results carry no
+description, so for those jobs the program depends on downloading the page.
+If that still fails (or any board's posting has under 200 characters of text),
+the job goes to your dashboard as **Potential** with the note *"unread:
+couldn't read the posting text, so it wasn't scored"* instead of a score the
+model would have had to guess from the title. Open the link to judge it
+yourself.
 
 > **Your results are never lost.** Each run writes its judged matches to a local
 > outbox *before* sending them to the dashboard. If the dashboard is unreachable,
@@ -233,6 +244,7 @@ Run 20260912-190642 · 2026-09-12 15:06 · 2m58s
   prefilter-no-match    373   no keyword hit, and similarity wasn't an outlier
   prefilter-over-cap    285   cleared the prefilter, then lost the --top cap   <-- worth a look
   judged-no               4   the model said no
+  published-unread        1   published unjudged: the posting text couldn't be read
   published-maybe         1   published to the dashboard as a maybe
 ```
 
@@ -247,6 +259,7 @@ The dispositions, in pipeline order:
 | `prefilter-over-cap` | It cleared the prefilter but `--top N` only judges the best N. |
 | `judge-error` | The model returned nothing usable after a retry. |
 | `judged-no` | The model rejected it; the record carries its one-line reason. |
+| `published-unread` | Under 200 characters of posting text, so not judged; sent to your dashboard as **Potential** with an "unread" note. |
 | `published-match` / `published-maybe` | Sent to your dashboard as **Potential**. |
 
 ### The two worth checking
@@ -321,6 +334,8 @@ Two honest limits:
 - A failed page fetch is recorded as an opaque **`no-text`**. The fetcher collapses
   an SSRF-policy block, a 403, a JavaScript-only page, a size cap and a DNS failure
   into one "no text" result, and separating them isn't worth loosening that guard.
+  For LinkedIn pages the record also carries `attempts`: how many tries the
+  fetch took.
 - `published-*` means *queued to your dashboard*. The dashboard de-duplicates
   server-side and reports only a batch total, so per-posting "this row was new"
   isn't knowable; the run's total is in the header's `published_added`.

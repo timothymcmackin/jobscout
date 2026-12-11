@@ -50,17 +50,28 @@ def _args(**extra):
     return args
 
 
+# The clock the audit module sees during these tests. The fixtures are dated
+# September 2026; with the real clock, closing a run prunes anything older than
+# RETAIN_DAYS, so once that date was 14 days past, every log a test wrote was
+# deleted the moment it was written.
+TEST_NOW = datetime(2026, 9, 12, 15, 0, 0, tzinfo=timezone.utc)
+
+
 class _AuditDirCase(unittest.TestCase):
-    """Redirect AUDIT_DIR to a temp dir. Without this the suite writes real audit
-    files into brain/state/audit/ — the mistake fetch.PAGE_CACHE_DIR makes."""
+    """Redirect AUDIT_DIR to a temp dir and pin the audit clock to TEST_NOW.
+    Without the redirect the suite writes real audit files into
+    brain/state/audit/ — the mistake fetch.PAGE_CACHE_DIR makes."""
 
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self._orig = A.AUDIT_DIR
         A.AUDIT_DIR = self.dir / "audit"
+        self._orig_now = A._now
+        A._now = lambda: TEST_NOW
 
     def tearDown(self):
         A.AUDIT_DIR = self._orig
+        A._now = self._orig_now
 
     def read(self, rec):
         """The records a recorder wrote, as (header, jobs)."""
@@ -385,8 +396,7 @@ class TestRetention(_AuditDirCase):
         return path
 
     def _stamp(self, days_ago):
-        return (datetime.now(timezone.utc)
-                - timedelta(days=days_ago)).strftime("%Y%m%d-%H%M%S")
+        return (TEST_NOW - timedelta(days=days_ago)).strftime("%Y%m%d-%H%M%S")
 
     def test_deletes_only_files_past_the_window(self):
         old = self._write(self._stamp(20))

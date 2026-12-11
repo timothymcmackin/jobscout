@@ -26,10 +26,12 @@ TIMEOUT = 15
 # the judge learn from itself instead of from the user. Their links still count
 # toward the exclusion set below — they just teach nothing.
 REJECTED_STATUSES = {"Rejected", "Declined"}
-# The brain's own published note shape ("maybe 55/100: …"), start-anchored. Any
-# line matching this is machine-written, never user feedback.
+# The brain's own published note shapes ("maybe 55/100: …", or "unread: …" for a
+# posting it couldn't read), start-anchored. Any line matching this is
+# machine-written, never user feedback.
+UNREAD_LABEL = "unread:"
 BRAIN_VERDICT = re.compile(
-    r"^\s*(match|maybe|no)\s+\d{1,3}/100(?:\s*:|\s*$)", re.IGNORECASE)
+    r"^\s*(?:(match|maybe|no)\s+\d{1,3}/100(?:\s*:|\s*$)|unread\s*:)", re.IGNORECASE)
 # Label the dashboard's Review reject flow prepends to the user's reason.
 USER_REJECT_LABEL = "Rejected: "
 

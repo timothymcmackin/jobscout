@@ -32,8 +32,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from urllib.parse import urlparse
 
 _BRAIN_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(_BRAIN_DIR)
@@ -56,9 +58,22 @@ from ats.scorer import CVScorer           # noqa: E402
 
 DEFAULT_TOP = 30
 FETCH_WORKERS = 6            # concurrent posting-page fetches
+# Hosts that rate-limit: LinkedIn answers roughly half of anonymous job-page
+# requests with HTTP 429, apparently by which of its servers answers, whatever
+# the spacing (measured 2026-12-11). So its pages are fetched one at a time,
+# with a pause before each request, and a failed fetch is retried after a
+# longer pause. Every other host is fetched concurrently.
+SERIAL_FETCH_HOSTS = ("linkedin.com",)
+SERIAL_FETCH_PAUSE = 2.0     # seconds before the first try; x2, x3... on retries
+SERIAL_FETCH_RETRIES = 4     # extra attempts after a failed fetch
 # A triage-model 'no' below this score is final; anything else — a higher
 # 'no', a 'maybe', a 'match', an error — is re-judged by the main model.
 TRIAGE_NO_BELOW = 30
+# Below this many characters of posting text there is nothing to judge: the
+# board sent no description and the page fetch failed (or returned only page
+# chrome). Such a job is published as "unread" instead of getting a score the
+# model would have to guess from the title alone.
+MIN_POSTING_CHARS = 200
 # Max rows per publish request. MUST stay <= the dashboard's MAX_INGEST / MAX_REJECT
 # (both 500 in dashboard/server.py): a bigger batch is rejected with a 400, which
 # would wedge the outbox forever once it grew past the limit. We chunk instead.
@@ -333,10 +348,7 @@ def _run_pipeline(conf: "cfg.Config", args,
     #    request, and thirty of them in series was most of a minute of waiting.
     print("Fetching full posting text...")
     with_text = 0
-    with ThreadPoolExecutor(max_workers=FETCH_WORKERS, thread_name_prefix="jobscout-fetch") as pool:
-        texts = list(pool.map(
-            lambda j: fetch.fetch_posting_text_cached(j["url"]) if j.get("url") else None,
-            candidates))
+    texts, attempts = _fetch_posting_texts(candidates)
     for j, text in zip(candidates, texts):
         j["_posting_text"] = _posting_text(j, text)
         if text:
@@ -347,7 +359,8 @@ def _run_pipeline(conf: "cfg.Config", args,
         audit_rec.note(j, fetch={"text": bool(text),
                                  "text_chars": len(text or ""),
                                  "description_chars": len(j.get("description") or ""),
-                                 "posting_chars": len(j["_posting_text"])})
+                                 "posting_chars": len(j["_posting_text"]),
+                                 **({"attempts": attempts[id(j)]} if id(j) in attempts else {})})
     print(f"Full text fetched: {with_text}/{len(candidates)}")
     audit_rec.counts(with_text=with_text)
 
@@ -378,7 +391,13 @@ def _run_pipeline(conf: "cfg.Config", args,
     rejects: list[dict] = []
     errors = 0
     triaged_out = 0
+    unread = 0
     for i, j in enumerate(candidates, 1):
+        if len(j.get("_posting_text") or "") < MIN_POSTING_CHARS:
+            unread += 1
+            print(f"[{i}/{len(candidates)}] unread     {j.get('title', '')[:50]!r}")
+            survivors.append(_unread_row(j, audit_rec, scored))
+            continue
         verdict = _judge_two_stage(judge, triage, j)
         if verdict is None:
             errors += 1
@@ -444,14 +463,15 @@ def _run_pipeline(conf: "cfg.Config", args,
 
     print(f"\nJudged {len(candidates)}: {len(survivors)} survivors, "
           f"{len(rejects)} rejected, {errors} errors"
-          + (f" ({triaged_out} rejected by the triage model alone)." if triage else "."))
+          + (f" ({triaged_out} rejected by the triage model alone)" if triage else "")
+          + (f"; {unread} unread (no posting text), published unjudged." if unread else "."))
     audit_rec.counts(survivors=len(survivors), rejects=len(rejects),
-                     judge_errors=errors, triaged_out=triaged_out)
+                     judge_errors=errors, triaged_out=triaged_out, unread=unread)
     # Checkpoint the audit before the publish leg — the scrape and the whole
     # judging pass are behind us, and a crash in publishing shouldn't cost the
     # record of it. Idempotent (atomic rename), so the final close supersedes it.
     audit_rec.close()
-    if errors == len(candidates):
+    if errors and errors == len(candidates) - unread:
         print("! Every judge call failed; no candidates were decided.", file=sys.stderr)
         return _finish(1, (None if args.dry_run else "failure"))
 
@@ -483,6 +503,66 @@ def _run_pipeline(conf: "cfg.Config", args,
     audit_rec.counts(published_added=added or 0)
     # Binary outcome — the generic body carries no count, just new-vs-none.
     return _finish(0, ("new" if (added or 0) > 0 else "none"))
+
+
+def _is_serial_host(url: str) -> bool:
+    """Is this URL on a host that must be fetched one request at a time?"""
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in SERIAL_FETCH_HOSTS)
+
+
+def _fetch_serially(urls: list[str]) -> list[tuple[str | None, int]]:
+    """(text, attempts) for each URL, fetched one at a time: a pause before every
+    request, and up to SERIAL_FETCH_RETRIES retries, each after a longer pause."""
+    out = []
+    for url in urls:
+        text, tries = None, 0
+        while text is None and tries <= SERIAL_FETCH_RETRIES:
+            tries += 1
+            time.sleep(SERIAL_FETCH_PAUSE * tries)
+            text = fetch.fetch_posting_text_cached(url)
+        out.append((text, tries))
+    return out
+
+
+def _fetch_posting_texts(candidates: list[dict]) -> tuple[list, dict]:
+    """Each candidate's fetched page text (None on failure), in candidate order,
+    plus {id(job): attempts} for the jobs fetched serially.
+
+    Most pages are fetched concurrently. Pages on SERIAL_FETCH_HOSTS go through
+    one worker, one at a time with retries, alongside the rest."""
+    texts: list[str | None] = [None] * len(candidates)
+    serial = [i for i, j in enumerate(candidates)
+              if j.get("url") and _is_serial_host(j["url"])]
+    serial_set = set(serial)
+    parallel = [i for i, j in enumerate(candidates)
+                if j.get("url") and i not in serial_set]
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS, thread_name_prefix="jobscout-fetch") as pool:
+        serial_future = pool.submit(_fetch_serially, [candidates[i]["url"] for i in serial])
+        for i, text in zip(parallel, pool.map(
+                lambda i: fetch.fetch_posting_text_cached(candidates[i]["url"]), parallel)):
+            texts[i] = text
+        attempts = {}
+        for i, (text, tries) in zip(serial, serial_future.result()):
+            texts[i] = text
+            attempts[id(candidates[i])] = tries
+    return texts, attempts
+
+
+def _unread_row(job: dict, audit_rec, scored: dict) -> dict:
+    """A dashboard row for a posting whose text couldn't be read: published
+    without a score, so you can open the link and decide yourself. Recorded as
+    judged so a run that fails to publish still retries it from the outbox
+    rather than judging it again."""
+    state.record(job, "unread", 0, scored)
+    note = (f"{dash.UNREAD_LABEL} couldn't read the posting text, so it wasn't "
+            f"scored — open the link to check it" + _age_suffix(job.get("date")))
+    audit_rec.decide(job, audit.PUBLISHED_UNREAD,
+                     f"only {len(job.get('_posting_text') or '')} characters of "
+                     f"posting text (under {MIN_POSTING_CHARS}), so not judged",
+                     publish={"queued": True, "note": note})
+    return {"Company": job.get("company", ""), "Role": job.get("title", ""),
+            "Job link": job.get("url", ""), "Notes": note}
 
 
 def _build_triage(conf: "cfg.Config", rejection_reasons: list[str]):

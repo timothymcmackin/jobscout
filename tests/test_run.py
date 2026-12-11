@@ -263,6 +263,10 @@ class _PipelineCase(unittest.TestCase):
         run.dash.reject = lambda base, items: {"added": len(items)}
         run.heuristic.rank = lambda jobs, queries, top, **kw: jobs
         run.fetch.fetch_posting_text_cached = lambda url: "posting text"
+        # The fixtures' posting text is a few characters long; judge it anyway.
+        # TestUnreadPostings restores the real floor.
+        self._min_chars = run.MIN_POSTING_CHARS
+        run.MIN_POSTING_CHARS = 1
         run.Judge = _FakeJudge
 
     def tearDown(self):
@@ -270,6 +274,7 @@ class _PipelineCase(unittest.TestCase):
          ST.save_pending, ST.save_scored) = self._state
         ST.LAST_RUN_FILE = self._last_run
         A.AUDIT_DIR = self._audit_dir
+        run.MIN_POSTING_CHARS = self._min_chars
         for (mod, name), orig in self._mods.items():
             setattr(mod, name, orig)
 
@@ -379,6 +384,131 @@ class TestPipelineOrdering(_PipelineCase):
         self.assertEqual((rc, outcome), (1, "failure"))
         self.assertEqual(self.order, [])
         self.assertFalse(ST.SCORED_FILE.exists())
+
+
+class TestSerialFetch(_PipelineCase):
+    """LinkedIn refuses bursts of requests, so its pages are fetched one at a
+    time, with a pause before each and retries on failure; other hosts stay
+    concurrent."""
+
+    def setUp(self):
+        super().setUp()
+        self.sleeps = []
+        self._sleep = run.time.sleep
+        run.time.sleep = self.sleeps.append
+
+    def tearDown(self):
+        run.time.sleep = self._sleep
+        super().tearDown()
+
+    def test_serial_hosts(self):
+        self.assertTrue(run._is_serial_host("https://www.linkedin.com/jobs/view/1"))
+        self.assertTrue(run._is_serial_host("https://linkedin.com/jobs/view/1"))
+        self.assertFalse(run._is_serial_host("https://notlinkedin.com/x"))
+        self.assertFalse(run._is_serial_host("https://x.com/linkedin.com"))
+
+    def test_linkedin_one_at_a_time_with_retries(self):
+        import threading
+        lock = threading.Lock()
+        active = {"now": 0, "max": 0}
+        calls = []
+        failures_left = {"https://www.linkedin.com/jobs/view/2": 2}
+
+        def fetch(url):
+            with lock:
+                calls.append(url)
+                if "linkedin" in url:
+                    active["now"] += 1
+                    active["max"] = max(active["max"], active["now"])
+            try:
+                if failures_left.get(url):
+                    failures_left[url] -= 1
+                    return None
+                return f"text for {url}"
+            finally:
+                if "linkedin" in url:
+                    with lock:
+                        active["now"] -= 1
+
+        jobs = [{"url": "https://www.linkedin.com/jobs/view/1"},
+                {"url": "https://x.com/a"},
+                {"url": "https://www.linkedin.com/jobs/view/2"},
+                {"url": "https://x.com/b"},
+                {"url": None}]
+        run.fetch.fetch_posting_text_cached = fetch
+        texts, attempts = run._fetch_posting_texts(jobs)
+        self.assertEqual(texts, ["text for https://www.linkedin.com/jobs/view/1",
+                                 "text for https://x.com/a",
+                                 "text for https://www.linkedin.com/jobs/view/2",
+                                 "text for https://x.com/b", None])
+        self.assertEqual(active["max"], 1)
+        self.assertEqual(attempts, {id(jobs[0]): 1, id(jobs[2]): 3})
+        li_calls = [u for u in calls if "linkedin" in u]
+        self.assertEqual(li_calls, ["https://www.linkedin.com/jobs/view/1"]
+                         + ["https://www.linkedin.com/jobs/view/2"] * 3)
+        # A pause before every LinkedIn request, growing with each retry.
+        p = run.SERIAL_FETCH_PAUSE
+        self.assertEqual(sorted(self.sleeps), sorted([p, p, 2 * p, 3 * p]))
+
+    def test_gives_up_after_the_retries_and_publishes_unread(self):
+        run.MIN_POSTING_CHARS = self._min_chars
+        url = "https://www.linkedin.com/jobs/view/9"
+        run.sources.collect = lambda *a, **k: [
+            {"url": url, "title": "T", "company": "C", "description": ""}]
+        calls = []
+        run.fetch.fetch_posting_text_cached = lambda u: calls.append(u)
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        run._run_pipeline(self._conf(), args)
+        self.assertEqual(len(calls), 1 + run.SERIAL_FETCH_RETRIES)
+        files = sorted(A.AUDIT_DIR.glob("run-*.jsonl"))
+        (rec,) = A.load_run(files[-1]).jobs
+        self.assertEqual(rec["stages"]["fetch"]["attempts"], 1 + run.SERIAL_FETCH_RETRIES)
+        self.assertEqual(rec["disposition"], A.PUBLISHED_UNREAD)
+
+
+class TestUnreadPostings(_PipelineCase):
+    """A posting with no readable text is published as "unread", never judged:
+    a score guessed from the title alone is worse than no score."""
+
+    def setUp(self):
+        super().setUp()
+        run.MIN_POSTING_CHARS = self._min_chars
+
+    def _run(self):
+        args = SimpleNamespace(top=30, dry_run=False, publish_only=False)
+        return run._run_pipeline(self._conf(), args)
+
+    def test_empty_posting_is_published_unjudged(self):
+        run.fetch.fetch_posting_text_cached = lambda url: None
+        sent = []
+        run.dash.ingest = lambda base, rows: (sent.extend(rows),
+                                              {"added": len(rows), "skipped": 0})[1]
+
+        class Never(_FakeJudge):
+            def judge(self, job):
+                raise AssertionError("an unread posting must not be judged")
+
+        run.Judge = Never
+        self.assertEqual(self._run(), (0, "new"))
+        (row,) = sent
+        self.assertTrue(row["Notes"].startswith(run.dash.UNREAD_LABEL))
+        self.assertEqual(ST.load_scored()["https://x.com/1"]["verdict"], "unread")
+        files = sorted(A.AUDIT_DIR.glob("run-*.jsonl"))
+        (rec,) = A.load_run(files[-1]).jobs
+        self.assertEqual(rec["disposition"], A.PUBLISHED_UNREAD)
+        self.assertNotIn("judge", rec["stages"])
+
+    def test_unread_note_is_never_user_feedback(self):
+        note = (f"{run.dash.UNREAD_LABEL} couldn't read the posting text, so it "
+                f"wasn't scored")
+        self.assertEqual(run.dash.user_feedback(note), "")
+        self.assertEqual(run.dash.user_feedback(f"Rejected: too junior\n\n{note}"),
+                         "too junior")
+
+    def test_enough_text_is_judged(self):
+        run.fetch.fetch_posting_text_cached = lambda url: "x" * run.MIN_POSTING_CHARS
+        self.assertEqual(self._run(), (0, "new"))
+        self.assertEqual(ST.load_scored()["https://x.com/1"]["verdict"], "match")
 
 
 class TestAuditTrail(_PipelineCase):

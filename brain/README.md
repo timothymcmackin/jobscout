@@ -51,9 +51,14 @@ onboarding first so `config.json` + `profile.md` exist.
    every hostile URL.
 6b. **Concurrency** — `sources.collect` drains enabled boards in a bounded
    thread pool and the fetch stage maps pages across another; rows and health
-   fold back in registry order, so output stays deterministic.
+   fold back in registry order, so output stays deterministic. Pages on
+   `SERIAL_FETCH_HOSTS` (LinkedIn) are the exception: one worker fetches them
+   one at a time, pausing before each and retrying failures, because LinkedIn
+   answers about half of anonymous requests with HTTP 429.
 7. **`judge.py`** — the local model judges each posting against `profile.md`, a
    strict JSON output contract, + an injected "USER-REJECTED PATTERNS" block.
+   A posting with under `MIN_POSTING_CHARS` (200) of text skips the judge and
+   is published with an "unread:" note instead of a guessed score.
    Output is validated field-by-field and **fails closed** — malformed output is
    skipped, never published as a fabricated verdict. A `warmup()` probe runs
    after the scrape so a stopped Ollama surfaces before the judging pass, not

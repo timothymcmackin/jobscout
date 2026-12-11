@@ -74,11 +74,12 @@ JUDGE_ERROR = "judge-error"
 JUDGED_NO = "judged-no"
 PUBLISHED_MAYBE = "published-maybe"
 PUBLISHED_MATCH = "published-match"
+PUBLISHED_UNREAD = "published-unread"
 
 DISPOSITIONS = (
     KNOWN_LINK, ALREADY_JUDGED, BLOCKED_POSITION,
     PREFILTER_NO_MATCH, PREFILTER_OVER_CAP,
-    JUDGE_ERROR, JUDGED_NO, PUBLISHED_MAYBE, PUBLISHED_MATCH,
+    JUDGE_ERROR, JUDGED_NO, PUBLISHED_UNREAD, PUBLISHED_MAYBE, PUBLISHED_MATCH,
     NOT_REACHED,
 )
 
@@ -93,12 +94,13 @@ BLURBS = {
     JUDGED_NO: "the model said no",
     PUBLISHED_MAYBE: "published to the dashboard as a maybe",
     PUBLISHED_MATCH: "published to the dashboard as a match",
+    PUBLISHED_UNREAD: "published unjudged: the posting text couldn't be read",
     NOT_REACHED: "the run ended before this one was decided",
 }
 # The two worth a second look when a job you wanted never appeared: one is a
 # fuzzy match that may be wrong, the other is a cap you can simply raise.
 SUSPECT = (BLOCKED_POSITION, PREFILTER_OVER_CAP)
-PUBLISHED = (PUBLISHED_MATCH, PUBLISHED_MAYBE)
+PUBLISHED = (PUBLISHED_MATCH, PUBLISHED_MAYBE, PUBLISHED_UNREAD)
 
 # Transient key the recorder caches on each job dict, alongside the pipeline's
 # own _score/_sim/_posting_text. Keyed by state.job_id rather than id(job)
