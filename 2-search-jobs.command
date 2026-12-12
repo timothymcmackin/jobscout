@@ -22,6 +22,8 @@
 #   ./2-search-jobs.command --dry-run   judge but don't publish
 #   ./2-search-jobs.command --top 10    cap how many postings are judged
 #
+# Each search run's output is also saved to logs/search-<date>_<time>.log.
+#
 # Threat model: runs on the user's own Mac, double-clicked. Inputs are the local
 # environment, config.json (user-written), and pass-through flags — all trusted.
 # The dashboard binds 127.0.0.1 only; failures exit cleanly with a remedy.
@@ -64,6 +66,26 @@ case "${1:-}" in
         shift
         ;;
 esac
+
+# --- run log ------------------------------------------------------------------
+# A search run also writes everything it prints (both stdout and stderr, from
+# this script, the dashboard and the brain) to its own file in logs/, so you can
+# read a run after the terminal window is gone. View-only runs have nothing worth
+# keeping, and headless runs are already captured by launchd in
+# logs/schedule.log, so neither gets a file.
+#   - tee -i ignores Ctrl-C, so the last lines still reach the file when you stop
+#     the dashboard.
+#   - The bold escape codes are stripped from the file copy only.
+#   - PYTHONUNBUFFERED keeps Python's output in step with the console now that it
+#     goes through a pipe instead of straight to the terminal.
+RUN_LOG=""
+if (( ! NO_SEARCH && ! HEADLESS )); then
+    mkdir -p logs
+    RUN_LOG="logs/search-$(date '+%Y-%m-%d_%H%M%S').log"
+    exec > >(tee -i >(sed $'s/\033\\[[0-9;]*m//g' >> "$RUN_LOG")) 2>&1
+    export PYTHONUNBUFFERED=1
+    say "Logging this run to ${RUN_LOG}"
+fi
 
 check_arch
 
@@ -166,5 +188,8 @@ fi
 open "$DASH_URL" >/dev/null 2>&1 || true
 say ""
 say "Dashboard is running at ${DASH_URL}"
+if [[ -n "$RUN_LOG" ]]; then
+    say "This run's log: ${SCRIPT_DIR}/${RUN_LOG}"
+fi
 say "Press Ctrl-C here to stop it when you're done."
 wait "$DASH_PID"

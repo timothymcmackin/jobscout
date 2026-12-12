@@ -4,6 +4,14 @@ All notable changes to JobScout are documented here.
 
 ## Unreleased
 
+### Added
+
+- **Each search run is saved to a log file.** `2-search-jobs.command` now
+  writes everything it prints in the terminal to
+  `logs/search-<date>_<time>.log` as well, so a run can be read after the
+  window is closed. View-only runs write no log, and headless runs keep
+  logging to `logs/schedule.log`.
+
 ### Changed
 
 - **A posting with no readable text is no longer scored.** LinkedIn search

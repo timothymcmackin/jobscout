@@ -122,6 +122,13 @@ Once you're set up, **make sure Ollama is running**, then double-click
 3. Opens the dashboard in your browser to review, and keeps it running until you
    press **Ctrl-C**.
 
+Everything the run prints in the terminal is also saved to its own file,
+`logs/search-<date>_<time>.log` (for example `logs/search-2026-12-12_074901.log`),
+so you can read it after closing the window. JobScout doesn't delete old run logs;
+remove them from `logs/` whenever you like. Opening the dashboard without
+searching writes no log, and scheduled runs log to `logs/schedule.log` instead
+(see [Run it on a schedule](#run-it-on-a-schedule)).
+
 The dashboard has three top-level views:
 
 - **⭐ Review** — the Potential jobs the search just found, waiting for your call.
