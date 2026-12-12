@@ -454,6 +454,16 @@ boards without judging or publishing anything:
 It runs the full scrape, prints the table, and exits non-zero if anything looks
 broken.
 
+**LinkedIn rate limits.** LinkedIn blocks anonymous searches that come too fast
+(HTTP 429, "too many requests"). To stay under the limit, JobScout waits 8–12
+seconds after each LinkedIn search (the other JobSpy boards get 2 seconds), which adds a couple
+of minutes to a run. If a LinkedIn search is still blocked, JobScout waits 60
+seconds and tries it once more. Searches that fail twice return no LinkedIn jobs
+for that run, and the health table and the end of the run say how many. This is
+usually temporary: run again later. If it happens every run, turn LinkedIn off
+with `"sources": { "linkedin": false }`. JobSpy's own `ERROR - JobSpy:LinkedIn
+... 429` log lines are expected when this happens.
+
 ## Advanced: extra job sources
 
 You can broaden coverage further by adding your own sources to `config.json`

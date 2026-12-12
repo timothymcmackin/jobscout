@@ -52,6 +52,7 @@ import notify                 # noqa: E402
 import sources                # noqa: E402
 import state                  # noqa: E402
 from judge import Judge       # noqa: E402
+from sources.jobspy import rate_limit_note  # noqa: E402
 
 from ats.cv import CVError, load_cv_text  # noqa: E402
 from ats.scorer import CVScorer           # noqa: E402
@@ -483,6 +484,9 @@ def _run_pipeline(conf: "cfg.Config", args,
         print(f"! {len(bad)} source(s) degraded this run "
               f"({', '.join(h['label'] for h in bad)}) — see \"Source health\" above, "
               f"or re-check with: brain/run.py --check-sources", file=sys.stderr)
+    limited = rate_limit_note()
+    if limited:
+        print(f"! {limited}", file=sys.stderr)
 
     # 8. publish (durably). Persist the outbox and publish BEFORE marking anything
     # scored: a posting must never be recorded as "already judged" (and so skipped

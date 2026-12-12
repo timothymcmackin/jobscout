@@ -20,6 +20,15 @@ All notable changes to JobScout are documented here.
 
 ### Fixed
 
+- **LinkedIn searches no longer fail as often with HTTP 429.** The search
+  calls (separate from the job-page fetches above) got the same "too many
+  requests" answer. JobScout now waits 8–12 seconds (randomized) after each
+  LinkedIn search instead of 2, and retries a rate-limited search once after 60
+  seconds.
+- **A rate-limited LinkedIn search is no longer silent.** JobSpy logs the 429
+  and returns no jobs, and the other JobSpy boards' rows used to hide the gap in
+  the combined JobSpy health row. The health table and the end of the run now
+  report how many LinkedIn searches were still blocked after the retry.
 - **The audit tests no longer depend on today's date.** Their fixtures are
   dated September 2026, so once that was more than 14 days ago, log pruning
   deleted each test's log as soon as it was written. The tests now pin the

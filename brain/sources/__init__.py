@@ -79,6 +79,12 @@ def health_summary() -> str:
         lines.append("  A degraded source is usually a feed URL that now answers 200 "
                      "with an HTML page, or an API that renamed a field. Check it: "
                      "brain/run.py --check-sources")
+    # LinkedIn shares one health row with the other JobSpy boards, so a
+    # rate-limited LinkedIn can hide behind their yield; report it on its own line.
+    from .jobspy import rate_limit_note
+    note = rate_limit_note()
+    if note:
+        lines.append(f"  ! {note}")
     return "\n".join(lines)
 
 

@@ -472,6 +472,105 @@ class TestJobSpyAdapter(unittest.TestCase):
             list(JOBSPY.collect_jobspy(conf))
         self.assertEqual(captured, ["linkedin"])
 
+    def test_linkedin_waits_longer_than_indeed(self):
+        waits = []
+        with patch.object(JOBSPY.time, "sleep", waits.append):
+            JOBSPY.pause_after("indeed")
+            JOBSPY.pause_after("linkedin")
+        self.assertEqual(waits[0], JOBSPY.JOBSPY_PAUSE)
+        low, high = JOBSPY.LINKEDIN_PAUSE
+        self.assertTrue(low <= waits[1] <= high)
+
+
+class _FakeFrame:
+    """Stands in for the pandas DataFrame JobSpy returns."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def iterrows(self):
+        return enumerate(self._rows)
+
+
+class TestLinkedInRateLimit(unittest.TestCase):
+    """JobSpy swallows LinkedIn 429s (it logs them and returns no jobs); the
+    adapter must notice from the log, retry once, and tally what still failed."""
+
+    def setUp(self):
+        JOBSPY.LINKEDIN_RATE_LIMIT["searches"] = 0
+        JOBSPY.LINKEDIN_RATE_LIMIT["failed"] = []
+
+    def _run(self, responses, site="linkedin"):
+        """responses: one (rows, log_429) pair per scrape_jobs call, in order."""
+        calls = []
+        waits = []
+        queue = list(responses)
+
+        def fake_scrape_jobs(**kwargs):
+            calls.append(kwargs)
+            rows, log_429 = queue.pop(0)
+            if log_429:
+                JOBSPY.logging.getLogger("JobSpy:LinkedIn").error(
+                    "LinkedIn: Max retries exceeded (Caused by ResponseError("
+                    "'too many 429 error responses'))")
+            return _FakeFrame(rows)
+
+        fake_module = types.SimpleNamespace(scrape_jobs=fake_scrape_jobs)
+        with patch.dict("sys.modules", {"jobspy": fake_module}), \
+                patch.object(JOBSPY.time, "sleep", waits.append), quiet():
+            out = list(JOBSPY.scrape_jobspy("tech writer", site, "united states",
+                                            "", True))
+        return out, calls, waits
+
+    def test_429_then_success_retries_once_and_keeps_retry_rows(self):
+        job = {"title": "Writer", "company": "Acme", "job_url": "https://x/1"}
+        out, calls, waits = self._run([([], True), ([job], False)])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(waits, [JOBSPY.LINKEDIN_RETRY_WAIT])
+        self.assertEqual([r["url"] for r in out], ["https://x/1"])
+        self.assertEqual(JOBSPY.LINKEDIN_RATE_LIMIT["failed"], [])
+        self.assertEqual(JOBSPY.rate_limit_note(), "")
+
+    def test_429_twice_is_tallied_and_reported(self):
+        out, calls, _ = self._run([([], True), ([], True)])
+        self.assertEqual(out, [])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(JOBSPY.LINKEDIN_RATE_LIMIT["failed"],
+                         [("tech writer", "united states")])
+        self.assertIn("1 of 1", JOBSPY.rate_limit_note())
+
+    def test_no_429_means_no_retry(self):
+        out, calls, waits = self._run([([], False)])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(waits, [])
+        self.assertEqual(JOBSPY.LINKEDIN_RATE_LIMIT["searches"], 1)
+
+    def test_indeed_is_never_retried(self):
+        # Even if something logs a 429 on the LinkedIn logger during an Indeed
+        # call, Indeed results are not watched or retried.
+        out, calls, waits = self._run([([], True)], site="indeed")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(waits, [])
+        self.assertEqual(JOBSPY.LINKEDIN_RATE_LIMIT["searches"], 0)
+
+    def test_watcher_is_detached_after_the_call(self):
+        logger = JOBSPY.logging.getLogger("JobSpy:LinkedIn")
+        before = list(logger.handlers)
+        self._run([([], True), ([], False)])
+        self.assertEqual(logger.handlers, before)
+
+    def test_health_summary_reports_rate_limit(self):
+        JOBSPY.LINKEDIN_RATE_LIMIT["searches"] = 13
+        JOBSPY.LINKEDIN_RATE_LIMIT["failed"] = [("a", "us"), ("b", "us")]
+        original = list(SRC.HEALTH)
+        SRC.HEALTH[:] = [{"key": "indeed", "label": "JobSpy (Indeed + LinkedIn)",
+                          "rows": 10, "invalid": 0, "with_company": 10,
+                          "problem": ""}]
+        try:
+            self.assertIn("LinkedIn rate-limited 2 of 13", SRC.health_summary())
+        finally:
+            SRC.HEALTH[:] = original
+
 
 class TestExtraLocations(unittest.TestCase):
     def _capture(self, locations, queries=("eng",), country="United States"):
