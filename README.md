@@ -423,7 +423,7 @@ needed:
 | Working Nomads | Public API | on | Large general remote board; also queried per search term |
 | We Work Remotely | RSS feed | on | Major remote board |
 | Hacker News Jobs | Public API | on | YC-network "Is Hiring" posts |
-| Words n Logic | Data in web page | on | Technical-writing and documentation jobs, mostly US; newest 100 |
+| Words n Logic | Data in web page | on | Technical-writing and documentation jobs, mostly US; up to 100, filtered by your remote preference |
 
 Every board is optional. To turn one off (or a default-off board on), add a
 `sources` block to `config.json` with only the overrides (unlisted boards keep
@@ -448,6 +448,13 @@ terms — the judge is what filters them down to your profile, so expect the raw
 scrape count to look big. Jobicy and Working Nomads are the exceptions: on top
 of their newest page they now run one targeted query per search term, so a
 niche role that never reaches the newest page still shows up.
+
+Words n Logic also uses your **remote preference** (`search.remote_preference`
+in `config.json`). Most of its jobs are on-site or hybrid, so with
+`remote-only` it skips jobs the site labels Hybrid or On-site and takes jobs
+that look remote first, then fills its 100 slots with jobs that have no label.
+With `hybrid-ok` it skips only On-site jobs; with `on-site` it skips nothing.
+Jobs with no label are always kept, and the judge decides from the full posting.
 
 **Source health.** A dead board usually doesn't error — it just quietly returns
 nothing (a retired feed URL serves an HTML page with a 200; an API renames a

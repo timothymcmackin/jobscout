@@ -1006,6 +1006,55 @@ class TestOtherAdapters(unittest.TestCase):
         self.assertEqual(rows[0]["date"], "2026-12-14")
         self.assertEqual(rows[1]["location"], "Remote (US)")
 
+    def test_wordsnlogic_filters_by_remote_preference(self):
+        jobs = [{"t": mode or "none", "m": mode, "u": f"https://x.example/{i}"}
+                for i, mode in enumerate(["Remote", "Hybrid", "On-site", "", "Flexible"])]
+        html = ('<script id="jobs-data" type="application/json">'
+                + json.dumps({"jobs": jobs}) + "</script>")
+        response = F.SafeResponse(200, {}, html.encode())
+        expected = {
+            "remote-only": ["Remote", "none", "Flexible"],
+            "hybrid-ok": ["Remote", "Hybrid", "none", "Flexible"],
+            "on-site": ["Remote", "Hybrid", "On-site", "none", "Flexible"],
+        }
+        for pref, titles in expected.items():
+            conf = types.SimpleNamespace(
+                search=types.SimpleNamespace(remote_preference=pref))
+            with patch.object(WNL.fetch, "fetch_url_safe", return_value=response):
+                rows = list(WNL.collect_wordsnlogic(conf))
+            self.assertEqual([r["title"] for r in rows], titles, pref)
+
+    def test_wordsnlogic_cap_counts_only_kept_jobs(self):
+        jobs = [{"t": f"On-site {i}", "m": "On-site", "u": f"https://x.example/o{i}"}
+                for i in range(WNL.MAX_API_ENTRIES)]
+        jobs.append({"t": "Remote", "m": "Remote", "u": "https://x.example/r"})
+        html = ('<script id="jobs-data" type="application/json">'
+                + json.dumps({"jobs": jobs}) + "</script>")
+        conf = types.SimpleNamespace(
+            search=types.SimpleNamespace(remote_preference="remote-only"))
+        with patch.object(WNL.fetch, "fetch_url_safe",
+                          return_value=F.SafeResponse(200, {}, html.encode())):
+            rows = list(WNL.collect_wordsnlogic(conf))
+        self.assertEqual([r["title"] for r in rows], ["Remote"])
+
+    def test_wordsnlogic_puts_remote_looking_jobs_first(self):
+        jobs = [
+            {"t": "Unlabeled new", "l": "Austin, TX", "u": "https://x.example/1"},
+            {"t": "Remote region", "rs": ["Remote (US)"], "u": "https://x.example/2"},
+            {"t": "Remote label", "m": "Remote", "u": "https://x.example/3"},
+        ]
+        html = ('<script id="jobs-data" type="application/json">'
+                + json.dumps({"jobs": jobs}) + "</script>")
+        response = F.SafeResponse(200, {}, html.encode())
+        for pref, titles in (
+                ("remote-only", ["Remote region", "Remote label", "Unlabeled new"]),
+                ("on-site", ["Unlabeled new", "Remote region", "Remote label"])):
+            conf = types.SimpleNamespace(
+                search=types.SimpleNamespace(remote_preference=pref))
+            with patch.object(WNL.fetch, "fetch_url_safe", return_value=response):
+                rows = list(WNL.collect_wordsnlogic(conf))
+            self.assertEqual([r["title"] for r in rows], titles, pref)
+
     def test_wordsnlogic_fails_loudly_when_data_block_missing(self):
         response = F.SafeResponse(200, {}, b"<html>redesigned</html>")
         with patch.object(WNL.fetch, "fetch_url_safe", return_value=response):
