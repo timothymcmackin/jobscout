@@ -19,6 +19,7 @@ from .jobspy import collect_jobspy
 from .newsletter import collect_newsletters
 from .remoteok import collect_remoteok
 from .remotive import collect_remotive
+from .wordsnlogic import collect_wordsnlogic
 from .rss import collect_rss
 from .working_nomads import collect_working_nomads
 from .wwr import collect_wwr
@@ -45,6 +46,7 @@ SOURCES = (
     SourceSpec("working_nomads", "Working Nomads", collect_working_nomads),
     SourceSpec("hn_jobs", "Hacker News Jobs", collect_hn_jobs),
     SourceSpec("wwr", "We Work Remotely RSS", collect_wwr),
+    SourceSpec("wordsnlogic", "Words n Logic", collect_wordsnlogic),
     # User-configured feeds: only "set up" when the config lists any, so an
     # empty list is skipped rather than reported as a degraded source.
     SourceSpec("rss", "User RSS feeds", collect_rss,

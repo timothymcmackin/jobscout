@@ -6,6 +6,10 @@ All notable changes to JobScout are documented here.
 
 ### Added
 
+- **New job board: Words n Logic** (jobs.wordsnlogic.com), a
+  technical-writing and documentation job board. On by default; turn it off
+  with `"sources": {"wordsnlogic": false}`. Each run takes its newest 100
+  postings.
 - **Each search run is saved to a log file.** `2-search-jobs.command` now
   writes everything it prints in the terminal to
   `logs/search-<date>_<time>.log` as well, so a run can be read after the

@@ -423,6 +423,7 @@ needed:
 | Working Nomads | Public API | on | Large general remote board; also queried per search term |
 | We Work Remotely | RSS feed | on | Major remote board |
 | Hacker News Jobs | Public API | on | YC-network "Is Hiring" posts |
+| Words n Logic | Data in web page | on | Technical-writing and documentation jobs, mostly US; newest 100 |
 
 Every board is optional. To turn one off (or a default-off board on), add a
 `sources` block to `config.json` with only the overrides (unlisted boards keep

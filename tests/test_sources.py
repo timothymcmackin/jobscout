@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import types
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -23,6 +24,7 @@ from sources import jobspy as JOBSPY
 from sources import newsletter as NL
 from sources import remoteok as REMOTEOK
 from sources import remotive as REMOTIVE
+from sources import wordsnlogic as WNL
 from sources import rss as RSS
 from sources import working_nomads as WN
 from sources import wwr as WWR
@@ -984,6 +986,34 @@ class TestOtherAdapters(unittest.TestCase):
         with patch.object(ARBEITNOW, "fetch_json", return_value=[]):
             with self.assertRaisesRegex(ValueError, "unexpected response shape"):
                 list(ARBEITNOW.collect_arbeitnow(None))
+
+    def test_wordsnlogic_reads_embedded_json(self):
+        jobs = [
+            {"t": "Technical Writer", "c": "Acme", "l": "Austin, TX", "m": "Hybrid",
+             "u": "https://acme.example/jobs/1", "d": "Write docs", "p": "2026-12-14"},
+            {"t": "", "u": "https://acme.example/jobs/2"},
+            {"t": "Docs Lead", "c": "Beta", "l": "", "r": "Remote (US)", "m": "Remote",
+             "u": "https://beta.example/j", "p": ""},
+        ]
+        html = ('<html><script id="jobs-data" type="application/json">'
+                + json.dumps({"jobs": jobs, "regions": []}) + "</script></html>")
+        response = F.SafeResponse(200, {}, html.encode())
+        with patch.object(WNL.fetch, "fetch_url_safe", return_value=response):
+            rows = list(WNL.collect_wordsnlogic(None))
+        self.assertEqual([r["title"] for r in rows], ["Technical Writer", "Docs Lead"])
+        self.assertEqual(rows[0]["company"], "Acme")
+        self.assertEqual(rows[0]["location"], "Austin, TX — Hybrid")
+        self.assertEqual(rows[0]["date"], "2026-12-14")
+        self.assertEqual(rows[1]["location"], "Remote (US)")
+
+    def test_wordsnlogic_fails_loudly_when_data_block_missing(self):
+        response = F.SafeResponse(200, {}, b"<html>redesigned</html>")
+        with patch.object(WNL.fetch, "fetch_url_safe", return_value=response):
+            with self.assertRaisesRegex(ValueError, "jobs-data block not found"):
+                list(WNL.collect_wordsnlogic(None))
+        with patch.object(WNL.fetch, "fetch_url_safe", return_value=None):
+            with self.assertRaises(HTTP.SourceFetchError):
+                list(WNL.collect_wordsnlogic(None))
 
     def test_arbeitnow_passes_string_date_through(self):
         # If the API ever sends an ISO string instead of epoch seconds, keep it.

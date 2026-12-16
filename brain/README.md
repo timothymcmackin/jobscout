@@ -74,7 +74,7 @@ onboarding first so `config.json` + `profile.md` exist.
 
 `registry.py` is the only code-level list of boards: JobSpy (Indeed, LinkedIn,
 Glassdoor, ZipRecruiter, Google Jobs), RemoteOK, Arbeitnow, Remotive, Jobicy,
-Himalayas, Working Nomads, We Work Remotely RSS, Hacker News Jobs, the user's
+Himalayas, Working Nomads, We Work Remotely RSS, Hacker News Jobs, Words n Logic, the user's
 own RSS feeds (`extra_rss`), a company ATS watchlist (`watch_companies` —
 Greenhouse/Ashby/Lever), roundup newsletters (`newsletter_feeds`), and IMAP
 job-alert emails (`email_alerts`). Every board defaults ON except Glassdoor,
@@ -89,4 +89,7 @@ shape (`{source, title, company, location, url, description, date}`), one
 `SourceSpec` entry in `registry.py`, tests in `tests/test_sources.py`. All
 fetching goes through `fetch.py`/`sources/http.py` — never call `requests` or a
 parser's URL mode directly from an adapter. Raw HTML job boards are out of
-scope (each needs bespoke scraping).
+scope (each needs bespoke scraping). Words n Logic is the exception: it has no
+API, but its home page embeds every job as one JSON block
+(`<script id="jobs-data">`), which the adapter reads; if the site drops that
+block, the source fails and the health table flags it.
